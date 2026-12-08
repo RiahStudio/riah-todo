@@ -656,6 +656,8 @@
   document.getElementById("undoBtn").addEventListener("click", async () => {
     // A body is what makes call() use POST — the API only accepts POST.
     await run("/api/undo", {});
+    // Spent either way: put back, or already back, or expired.
+    showUndo(null);
     say("Put it back.");
   });
 
@@ -700,10 +702,20 @@
     return payload.priorities;
   }
 
-  /** One level of undo, offered for a while after a removal. */
+  /**
+   * One level of undo, offered for a while after a removal. The server stops
+   * offering it once it expires; the timer hides it on the minute even if a
+   * poll is late.
+   */
+  let undoTimer = null;
   function showUndo(available) {
-    undoBar.hidden = !available;
-    if (available) undoWhat.textContent = available.what;
+    clearTimeout(undoTimer);
+    const left = available && available.expiresAt ? Date.parse(available.expiresAt) - Date.now() : NaN;
+    const live = Boolean(available) && !(left <= 0);
+    undoBar.hidden = !live;
+    if (!live) return;
+    undoWhat.textContent = available.what;
+    if (Number.isFinite(left)) undoTimer = setTimeout(() => { undoBar.hidden = true; }, left);
   }
 
   async function run(path, body) {

@@ -6,7 +6,7 @@
 # Left-click icon : opens the note in the TOP-RIGHT corner of the screen.
 # Click anywhere out: it goes away, and stays away until the icon is clicked again.
 # Click a row     : ticks it off (or un-ticks it). Writes straight to the file.
-# Right-click row : rename / remove / move up / move down.
+# Right-click row : menu -- Edit, or move it to Today / Tomorrow / Later.
 # Hover a row, click z : sleeps it (off the list, not done).
 # WAKE on a sleeping row puts it back. BACK TO LIST returns to the list.
 # Hover a row, click + : starts a subtask.
@@ -52,29 +52,55 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
   exit 0
 }
 
-# Shot mode is the visual smoke test: draw the note, save it as a PNG, quit.
-# It must not fight the real tray for the single-instance mutex.
-$script:ShotPath = $env:RIAH_TODO_TRAY_SHOT
-if (-not $script:ShotPath) {
-  $created = $false
-  # Script-scoped: a reload has to let go of this before its replacement starts,
-  # or the replacement sees the name taken and exits immediately.
-  $script:Mutex = New-Object System.Threading.Mutex($true, 'RiahTodoTray', [ref]$created)
-  if (-not $created) {
-    Write-TrayLog 'exit_duplicate_instance'
-    exit 0
+# A note started from inside a Claude session (an agent restarting it) lives in
+# that session's process tree. Claude ends the tree when the session closes, so
+# the note vanished with no log line (2026-12-08, ~19:00), and Claude's app can
+# hand it a private copy of AppData, so its saves never reached the real list.
+# Hand the start to Windows instead (WMI), like a launch from the desktop.
+# Test runs point the note at their own file and stay where they are.
+function Test-InsideClaude {
+  try {
+    $procId = $PID
+    $child = $null
+    for ($i = 0; $i -lt 16; $i++) {
+      $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $procId) -ErrorAction Stop
+      if (-not $p) { return $false }
+      # A recycled PID is not our parent: a parent starts before its child.
+      if ($child -and $p.CreationDate -gt $child.CreationDate) { return $false }
+      if ($i -gt 0 -and [string]$p.Name -match '^claude') { return $true }
+      if (-not $p.ParentProcessId -or $p.ParentProcessId -eq $procId) { return $false }
+      $child = $p
+      $procId = $p.ParentProcessId
+    }
+  } catch {}
+  return $false
+}
+if (-not $env:RIAH_TODO_FILE -and -not $env:RIAH_TODO_DIR -and -not $env:RIAH_TODO_TRAY_SHOT -and
+    -not $env:RIAH_TODO_STAY) {
+  if (Test-InsideClaude) {
+    try {
+      $vbs = Join-Path (Split-Path -Parent $PSCommandPath) 'tray-hidden.vbs'
+      $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine = ('wscript.exe //B //Nologo "' + $vbs + '"')
+        CurrentDirectory = (Split-Path -Parent $PSCommandPath)
+      }
+      if ($r.ReturnValue -eq 0) { Write-TrayLog 'detached_from_claude'; exit 0 }
+      Write-TrayLog ('detach_failed rc=' + $r.ReturnValue)
+    } catch { Write-TrayLog ('detach_failed ' + $_.Exception.Message) }
   }
 }
 
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-
-# --- native bits: DPI, true icon rect, and putting the window where we asked ---
-function Ensure-NativeType {
-  if ('RiahTodo.Native' -as [type]) { $script:HasNative = $true; return $true }
-  $src = @'
+# --- native helpers, compiled once and kept ---
+# Add-Type -TypeDefinition runs the C# compiler on every start: about a second
+# per block and a burst of CPU, which made the note take ~6s to appear. All of
+# it is one source now, compiled once into scratch\ and loaded from there after
+# that. The file name carries a hash of the source, so an edit here gets a fresh
+# build and an old one is never loaded by mistake.
+$script:NativeSrc = @'
 using System;
+using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 namespace RiahTodo {
   public static class Native {
     [StructLayout(LayoutKind.Sequential)]
@@ -89,6 +115,8 @@ namespace RiahTodo {
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
     [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr handle);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -105,15 +133,192 @@ namespace RiahTodo {
     [DllImport("shell32.dll", SetLastError=true)]
     public static extern int Shell_NotifyIconGetRect(ref NOTIFYICONIDENTIFIER identifier, out RECT iconLocation);
   }
+
+  // Its own app identity on the taskbar. Without it Windows files the window
+  // under powershell.exe, shows the PowerShell icon, and a pin pins PowerShell.
+  public static class AppIdentity {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+    [DllImport("shell32.dll")]
+    static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid riid, out IPropertyStore store);
+    [DllImport("ole32.dll")]
+    static extern int PropVariantClear(ref PropVariant pv);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct PropertyKey { public Guid fmtid; public uint pid; public PropertyKey(Guid g, uint p) { fmtid = g; pid = p; } }
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct PropVariant {
+      [FieldOffset(0)] public ushort vt;
+      [FieldOffset(8)] public IntPtr p;
+      [FieldOffset(16)] public IntPtr p2;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+      [PreserveSig] int GetCount(out uint count);
+      [PreserveSig] int GetAt(uint index, out PropertyKey key);
+      [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+      [PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant value);
+      [PreserveSig] int Commit();
+    }
+
+    static readonly Guid AppModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+
+    public static int SetProcess(string appId) { return SetCurrentProcessExplicitAppUserModelID(appId); }
+
+    static int SetString(IPropertyStore store, uint pid, string value) {
+      PropertyKey key = new PropertyKey(AppModel, pid);
+      PropVariant pv = new PropVariant();
+      pv.vt = 31; // VT_LPWSTR
+      pv.p = Marshal.StringToCoTaskMemUni(value);
+      try { return store.SetValue(ref key, ref pv); }
+      finally { PropVariantClear(ref pv); }
+    }
+
+    // Relaunch command, icon and name first, then the id: the taskbar reads the
+    // relaunch details when the id is set.
+    public static int SetWindow(IntPtr hwnd, string appId, string command, string icon, string name) {
+      Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+      IPropertyStore store;
+      int hr = SHGetPropertyStoreForWindow(hwnd, ref iid, out store);
+      if (hr != 0 || store == null) return hr;
+      try {
+        SetString(store, 2, command);
+        SetString(store, 3, icon);
+        SetString(store, 4, name);
+        hr = SetString(store, 5, appId);
+        store.Commit();
+        return hr;
+      } finally { Marshal.ReleaseComObject(store); }
+    }
+  }
+
+  // A borderless window ignores the taskbar button unless it carries the
+  // minimize style, and WinForms only lets a subclass set that before the
+  // window exists.
+  public class NoteForm : Form {
+    protected override CreateParams CreateParams {
+      get {
+        CreateParams cp = base.CreateParams;
+        cp.Style |= 0x00020000; // WS_MINIMIZEBOX: the taskbar button minimizes and restores it
+        cp.Style |= 0x00080000; // WS_SYSMENU: the taskbar button's right-click can close it
+        return cp;
+      }
+    }
+  }
+
+  // The dark colours for the ... menu.
+  public class DarkMenuColors : ProfessionalColorTable {
+    static readonly Color Bg = Color.FromArgb(24, 24, 28);
+    static readonly Color Hover = Color.FromArgb(38, 38, 44);
+    static readonly Color Line = Color.FromArgb(50, 50, 54);
+    public override Color ToolStripDropDownBackground { get { return Bg; } }
+    public override Color ImageMarginGradientBegin { get { return Bg; } }
+    public override Color ImageMarginGradientMiddle { get { return Bg; } }
+    public override Color ImageMarginGradientEnd { get { return Bg; } }
+    public override Color MenuBorder { get { return Line; } }
+    public override Color MenuItemBorder { get { return Hover; } }
+    public override Color MenuItemSelected { get { return Hover; } }
+    public override Color MenuItemSelectedGradientBegin { get { return Hover; } }
+    public override Color MenuItemSelectedGradientEnd { get { return Hover; } }
+    public override Color SeparatorDark { get { return Line; } }
+    public override Color SeparatorLight { get { return Bg; } }
+  }
 }
 '@
+
+function Import-NativeTypes([bool]$compile = $true) {
+  if ('RiahTodo.Native' -as [type]) { return $true }
+  $dir = Join-Path $script:Root 'scratch'
+  $hash = ''
   try {
-    Add-Type -TypeDefinition $src -Language CSharp -ErrorAction Stop
-    $script:HasNative = [bool]('RiahTodo.Native' -as [type])
-  } catch {
-    $script:HasNative = [bool]('RiahTodo.Native' -as [type])
-    if (-not $script:HasNative) { Write-TrayLog ('native_type_fail: ' + $_.Exception.Message) }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($script:NativeSrc))
+    $hash = ([System.BitConverter]::ToString($bytes, 0, 6)).Replace('-', '').ToLowerInvariant()
+  } catch {}
+  $name = 'riah-todo-native-' + $hash + '.dll'
+  $dll = Join-Path $dir $name
+  if ($hash -and (Test-Path -LiteralPath $dll)) {
+    try {
+      Add-Type -Path $dll -ErrorAction Stop
+      if ('RiahTodo.Native' -as [type]) { return $true }
+    } catch { Write-TrayLog ('native_load_fail ' + $_.Exception.Message) }
   }
+  if (-not $compile) { return $false }
+  $refs = @('System.Windows.Forms', 'System.Drawing')
+  if ($hash) {
+    try {
+      if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+      # Build beside it under a name of its own, then rename into place, so two
+      # copies starting together never load a half-written file.
+      $tmp = Join-Path $dir ('riah-todo-native-' + $hash + '.' + $PID + '.build.dll')
+      Add-Type -TypeDefinition $script:NativeSrc -Language CSharp -ReferencedAssemblies $refs `
+        -OutputAssembly $tmp -OutputType Library -ErrorAction Stop
+      try { Move-Item -LiteralPath $tmp -Destination $dll -ErrorAction Stop }
+      catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+      Add-Type -Path $dll -ErrorAction Stop
+      Write-TrayLog ('native_built ' + $name)
+      # Builds of older source. One still loaded by a running copy is locked and
+      # simply stays until next time.
+      Get-ChildItem -LiteralPath $dir -Filter 'riah-todo-native-*.dll' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne $name } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    } catch { Write-TrayLog ('native_cache_fail ' + $_.Exception.Message) }
+  }
+  # Last resort: compile in memory, the old way. Slower, never missing.
+  if (-not ('RiahTodo.Native' -as [type])) {
+    try {
+      Add-Type -TypeDefinition $script:NativeSrc -Language CSharp -ReferencedAssemblies $refs -ErrorAction Stop
+    } catch { Write-TrayLog ('native_type_fail ' + $_.Exception.Message) }
+  }
+  return [bool]('RiahTodo.Native' -as [type])
+}
+
+# Shot mode is the visual smoke test: draw the note, save it as a PNG, quit.
+# It must not fight the real tray for the single-instance mutex.
+$script:ShotPath = $env:RIAH_TODO_TRAY_SHOT
+if (-not $script:ShotPath) {
+  $created = $false
+  # Script-scoped: a reload has to let go of this before its replacement starts,
+  # or the replacement sees the name taken and exits immediately.
+  $script:Mutex = New-Object System.Threading.Mutex($true, 'RiahTodoTray', [ref]$created)
+  if (-not $created) {
+    # Already running. Double-clicking the desktop icon must still end with the
+    # list on screen, so ask the running copy to come forward, then leave.
+    try {
+      # This copy was just started by a click, so it may hand its right to take
+      # the foreground to the running copy; without this Windows only flashes it.
+      # Load the kept build only: compiling here would hold up the click.
+      try {
+        if (Import-NativeTypes $false) { [void][RiahTodo.Native]::AllowSetForegroundWindow(-1) }
+      } catch {}
+      $wake = [System.Threading.EventWaitHandle]::OpenExisting('RiahTodoShow')
+      [void]$wake.Set()
+      $wake.Dispose()
+    } catch {}
+    Write-TrayLog 'exit_duplicate_instance'
+    exit 0
+  }
+  $script:ShowSignal = New-Object System.Threading.EventWaitHandle($false,
+    [System.Threading.EventResetMode]::AutoReset, 'RiahTodoShow')
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+# --- native helpers and the taskbar identity ---
+# One kept build (see Import-NativeTypes). The app id has to be set before any
+# window exists, so the taskbar button shows the To-Do icon, not PowerShell's.
+$script:AppId = 'RiahStudio.RiahToDo'
+$script:HasNative = [bool](Import-NativeTypes)
+if (-not $script:ShotPath -and ('RiahTodo.AppIdentity' -as [type])) {
+  try { [void][RiahTodo.AppIdentity]::SetProcess($script:AppId) } catch { Write-TrayLog ('appid_process_fail ' + $_.Exception.Message) }
+}
+
+# --- native bits: DPI, true icon rect, and putting the window where we asked ---
+function Ensure-NativeType {
+  $script:HasNative = [bool](Import-NativeTypes)
   return $script:HasNative
 }
 
@@ -133,19 +338,8 @@ Write-TrayLog 'starting'
 Ensure-NativeType | Out-Null
 # Per-Monitor V2 (-4) keeps the note sharp at 150% on Win11. Usage's older
 # SetProcessDPIAware-only call is what made that tray look soft and wrongly sized.
-if (-not ('RiahTodoDpi' -as [type])) {
-  try {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class RiahTodoDpi {
-  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-}
-'@ -Language CSharp -ErrorAction Stop
-  } catch {}
-}
-if ('RiahTodoDpi' -as [type]) {
-  try { $script:DpiAware = [RiahTodoDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch {}
+if ($script:HasNative) {
+  try { $script:DpiAware = [RiahTodo.Native]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch {}
 }
 if (-not $script:DpiAware -and $script:HasNative) {
   try { $script:DpiAware = [RiahTodo.Native]::SetProcessDPIAware() } catch {}
@@ -179,8 +373,22 @@ $script:SettingsPath = Join-Path (Split-Path -Parent $script:StorePath) 'setting
 $script:FileAfterMinutes = 120
 $script:VaultPath = ''
 $script:VaultSubfolder = ''
+$script:SettingsStamp = $null
 $script:PosPath   = Join-Path $script:Root 'scratch\note-geometry.json'
-$script:List      = @{ date = (Get-Date -Format 'yyyy-MM-dd'); items = @() }
+# His day ends at 5 am, not midnight: he works late and is never up past five
+# (owner, 2026-12-08). Until then it is still "today", and at five Tomorrow
+# becomes Today. Mirrors DAY_ENDS_AT_HOUR in lib/store.mjs.
+$script:DayEndsAtHour = 5
+if ($env:RIAH_TODO_DAY_ENDS_AT) { try { $script:DayEndsAtHour = [int]$env:RIAH_TODO_DAY_ENDS_AT } catch {} }
+function Get-ListDay {
+  return (Get-Date).AddHours(-1 * $script:DayEndsAtHour).ToString('yyyy-MM-dd')
+}
+# Ticks of every-day (pinned) tasks taken back when the day turned over, to be
+# filed by Sync-List; and the day they belonged to.
+$script:RolledTicks = @()
+$script:RolledDay = $null
+$script:PinnedReset = 0
+$script:List      = @{ date = (Get-ListDay); items = @() }
 $script:LastStamp = $null
 $script:LongAgo   = (Get-Date).AddDays(-1)
 
@@ -257,11 +465,109 @@ function Exit-StoreLock {
   try { Remove-Item -LiteralPath ($script:StorePath + '.lock') -Force -ErrorAction SilentlyContinue } catch {}
 }
 
+# Claude's Windows app (like any MSIX app) can keep a private copy of AppData
+# for the programs it starts. Once a "Riah To-Do" folder exists in that private
+# copy, a note started from a Claude session reads and saves the private list,
+# while a note started from the desktop reads the real one: two lists that never
+# meet. Seen 2026-12-08: the desktop note showed the owner's list from August
+# because every save since then had gone into Claude's copy. At start, set any
+# such private folder aside and take its list into the real folder when it is
+# the newer one, so every launch sees one file again. Once the private folder is
+# gone, saves from inside Claude land in the real folder (checked 2026-12-08).
+function Merge-BubbleCopies {
+  if ($env:RIAH_TODO_FILE -or $env:RIAH_TODO_DIR -or $script:ShotPath) { return }
+  $found = @()
+  try {
+    $found = @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Packages\*\LocalCache\Roaming\Riah To-Do') -Directory -Force -ErrorAction SilentlyContinue)
+  } catch {}
+  $realDir = Split-Path -Parent $script:StorePath
+  foreach ($dir in $found) {
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $asideName = $dir.Name + '.set-aside-' + $stamp
+    $aside = Join-Path (Split-Path -Parent $dir.FullName) $asideName
+    try { Rename-Item -LiteralPath $dir.FullName -NewName $asideName -ErrorAction Stop }
+    catch { Write-TrayLog ('bubble_copy_stuck ' + $dir.FullName + ' ' + $_.Exception.Message); continue }
+    Write-TrayLog ('bubble_copy_found ' + $dir.FullName)
+    if (-not (Test-Path -LiteralPath $realDir)) { New-Item -ItemType Directory -Path $realDir -Force | Out-Null }
+    foreach ($name in @('today.json', 'settings.json')) {
+      $from = Join-Path $aside $name
+      $to = Join-Path $realDir $name
+      if (-not (Test-Path -LiteralPath $from)) { continue }
+      $fromAt = (Get-Item -LiteralPath $from -Force).LastWriteTimeUtc
+      $toAt = $null
+      if (Test-Path -LiteralPath $to) { $toAt = (Get-Item -LiteralPath $to -Force).LastWriteTimeUtc }
+      if ($null -ne $toAt -and $toAt -ge $fromAt) { continue }
+      if ($name -eq 'today.json') {
+        # Only a list that parses replaces anything, and the old one is kept.
+        try {
+          $j = [System.IO.File]::ReadAllText($from) | ConvertFrom-Json
+          if ($null -eq $j -or $null -eq $j.items) { continue }
+        } catch { continue }
+        if (-not (Enter-StoreLock)) { continue }
+        try {
+          if ($null -ne $toAt) {
+            [System.IO.File]::Copy($to, (Join-Path $realDir ('today.before-bubble-' + $stamp + '.json')), $true)
+          }
+          $tmp = $to + '.tmp'
+          [System.IO.File]::Copy($from, $tmp, $true)
+          if ($null -ne $toAt) { [System.IO.File]::Replace($tmp, $to, [NullString]::Value) }
+          else { [System.IO.File]::Move($tmp, $to) }
+          (Get-Item -LiteralPath $to -Force).LastWriteTimeUtc = [DateTime]::UtcNow
+        } catch {
+          Write-TrayLog ('bubble_copy_fail ' + $_.Exception.Message)
+          continue
+        } finally { Exit-StoreLock }
+      } else {
+        try { [System.IO.File]::Copy($from, $to, $true) } catch { continue }
+      }
+      Write-TrayLog ('bubble_copy_taken ' + $name)
+    }
+    # Tasks finished while saves went to the private copy were filed there.
+    # Add any the real archive lacks, unchanged, so nothing finished goes missing.
+    try {
+      $fromFiled = Join-Path $aside 'today-filed.json'
+      if (Test-Path -LiteralPath $fromFiled) {
+        $theirsRaw = [System.IO.File]::ReadAllText($fromFiled)
+        $theirs = @()
+        if ($theirsRaw -and $theirsRaw.Trim()) { $theirs = @(($theirsRaw | ConvertFrom-Json -ErrorAction Stop)) }
+        $ours = @()
+        if (Test-Path -LiteralPath $script:FiledPath) {
+          $oursRaw = [System.IO.File]::ReadAllText($script:FiledPath)
+          if ($oursRaw -and $oursRaw.Trim()) { $ours = @(($oursRaw | ConvertFrom-Json -ErrorAction Stop)) }
+        }
+        $seen = @{}
+        $out = New-Object System.Collections.ArrayList
+        foreach ($e in $ours) { if ($null -eq $e) { continue }; [void]$out.Add($e); $seen[([string]$e.id + '@' + [string]$e.completedAt)] = $true }
+        $added = 0
+        foreach ($e in $theirs) {
+          if ($null -eq $e) { continue }
+          $k = [string]$e.id + '@' + [string]$e.completedAt
+          if ($seen.ContainsKey($k)) { continue }
+          $seen[$k] = $true; [void]$out.Add($e); $added++
+        }
+        if ($added -gt 0) {
+          $json = ConvertTo-Json -InputObject @($out.ToArray()) -Depth 5
+          $tmp = $script:FiledPath + '.' + $PID + '.tmp'
+          [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+          if (Test-Path -LiteralPath $script:FiledPath) { [System.IO.File]::Replace($tmp, $script:FiledPath, [NullString]::Value) }
+          else { [System.IO.File]::Move($tmp, $script:FiledPath) }
+          Write-TrayLog ('bubble_filed_taken +' + $added)
+        }
+      }
+    } catch { Write-TrayLog ('bubble_filed_fail ' + $_.Exception.Message) }
+  }
+}
+
 function Read-Store {
   # A missing, empty, or half-written file is an empty list -- never a crash and
   # never a dialog. The next good write repairs it.
-  $today = Get-Date -Format 'yyyy-MM-dd'
+  $today = Get-ListDay
+  $script:RolledTicks = @()
+  $script:RolledDay = $null
   $items = New-Object System.Collections.ArrayList
+  # Once the day turns over, what was planned for tomorrow IS today. Mirrors
+  # normalize() in lib/store.mjs; the stamp is the date the file was last written.
+  $rollTomorrow = $false
   # "Not there yet" and "there but unreadable" are different. A first run may
   # start empty; a torn file must never be shown as an empty list and then
   # written over. Mirrors ListUnreadableError in lib/store.mjs.
@@ -269,6 +575,21 @@ function Read-Store {
   try {
     if (Test-Path -LiteralPath $script:StorePath) {
       $raw = [System.IO.File]::ReadAllText($script:StorePath)
+      # An emptied file (a cut-off save, a sync tool) is not "no tasks". If the
+      # last good copy has tasks, show those; the next save puts them back.
+      if (-not ($raw -and $raw.Trim())) {
+        try {
+          $prevPath = $script:StorePath + '.prev'
+          if (Test-Path -LiteralPath $prevPath) {
+            $prevRaw = [System.IO.File]::ReadAllText($prevPath)
+            $pj = $prevRaw | ConvertFrom-Json
+            if ($null -ne $pj -and @($pj.items).Count -gt 0) {
+              $raw = $prevRaw
+              Write-TrayLog ('read_empty_used_prev items=' + @($pj.items).Count)
+            }
+          }
+        } catch {}
+      }
       if ($raw -and $raw.Trim()) {
         $j = $null
         try {
@@ -283,6 +604,8 @@ function Read-Store {
           Write-TrayLog 'read_corrupt: not a Riah To-Do list'
           return @{ date = $today; items = @() }
         }
+        try { if ($j.date -and [string]$j.date -lt $today) { $rollTomorrow = $true; $script:RolledDay = [string]$j.date } } catch {}
+        $rolled = New-Object System.Collections.ArrayList
         foreach ($it in @($j.items)) {
           if ($null -eq $it) { continue }
           $label = ''
@@ -302,12 +625,23 @@ function Read-Store {
           # for later silently became "today" on the very next read.
           $sec = 'today'
           try { if ($it.section -and @('today','tomorrow','future') -contains [string]$it.section) { $sec = [string]$it.section } } catch {}
+          if ($rollTomorrow -and $sec -eq 'tomorrow') { $sec = 'today' }
           $slept = $false
           try { $slept = [bool]$it.slept } catch {}
           $sleptAt = $null
           try { if ($it.sleptAt) { $sleptAt = [string]$it.sleptAt } } catch {}
-          [void]$items.Add(@{ id = $id; label = $label; completed = $done; completedAt = $at; parentId = $parent; section = $sec; slept = $slept; sleptAt = $sleptAt })
+          $pinned = $false
+          try { $pinned = [bool]$it.pinned } catch {}
+          # A new day: an every-day (pinned) task starts it unticked. Its tick is
+          # kept for the archive and Obsidian, filed by Sync-List.
+          if ($rollTomorrow -and $pinned -and -not $parent -and $done) {
+            [void]$rolled.Add(@{ id = $id; label = $label; completed = $true; completedAt = $at; parentId = $null })
+            $done = $false
+            $at = $null
+          }
+          [void]$items.Add(@{ id = $id; label = $label; completed = $done; completedAt = $at; parentId = $parent; section = $sec; slept = $slept; sleptAt = $sleptAt; pinned = $pinned })
         }
+        $script:RolledTicks = @($rolled.ToArray())
         # A read that returns FEWER tasks than the file holds is the dangerous
         # one: the note shows a short list, the next tick writes it back, and the
         # rest are gone for real. The empty-write guard never saw this because
@@ -351,9 +685,11 @@ function Read-Store {
           completed = [bool]$it.completed
           completedAt = $(if ($it.completedAt) { [string]$it.completedAt } else { $null })
           parentId = $(if ($it.parentId) { [string]$it.parentId } else { $null })
-          section = $(if ($it.section -and @('today','tomorrow','future') -contains [string]$it.section) { [string]$it.section } else { 'today' })
+          section = $(if ($it.section -and @('today','future') -contains [string]$it.section) { [string]$it.section }
+            elseif ([string]$it.section -eq 'tomorrow' -and -not $rollTomorrow) { 'tomorrow' } else { 'today' })
           slept = $(if ($it.slept) { [bool]$it.slept } else { $false })
           sleptAt = $(if ($it.sleptAt) { [string]$it.sleptAt } else { $null })
+          pinned = $(if ($it.pinned) { [bool]$it.pinned } else { $false })
         })
       }
       $threaded = @(Invoke-Thread @($again.ToArray()))
@@ -389,6 +725,7 @@ function Invoke-Thread($items) {
       section = $(if ($i.section -and @('today','tomorrow','future') -contains [string]$i.section) { [string]$i.section } else { 'today' })
       slept = [bool]$i.slept
       sleptAt = $i.sleptAt
+      pinned = [bool]$i.pinned
       depth = 0
     })
   }
@@ -424,9 +761,14 @@ function Invoke-Thread($items) {
   # An explicit stack rather than recursion: PowerShell functions cannot see
   # their own name reliably inside a scriptblock, and this keeps it obvious.
   # Today first, then tomorrow, then later; order within a group is kept.
+  # Pinned tasks lead their group. Mirrors threadItems() in lib/store.mjs.
   $ordered = New-Object System.Collections.ArrayList
+  # A pinned task is an every-day task: it lives on Today, and Tomorrow shows it
+  # too (see Measure-Rows). Mirrors threadItems() in lib/store.mjs.
+  foreach ($r in $roots) { if ($r.pinned -and [string]$r.section -eq 'tomorrow') { $r.section = 'today' } }
   foreach ($sec in @('today','tomorrow','future')) {
-    foreach ($r in $roots) { if ([string]$r.section -eq $sec) { [void]$ordered.Add($r) } }
+    foreach ($r in $roots) { if ([string]$r.section -eq $sec -and $r.pinned) { [void]$ordered.Add($r) } }
+    foreach ($r in $roots) { if ([string]$r.section -eq $sec -and -not $r.pinned) { [void]$ordered.Add($r) } }
   }
   $n = 0
   foreach ($r in $ordered) {
@@ -507,6 +849,17 @@ function Get-TopLevel {
 }
 
 function Write-Store($list) {
+  $ok = Write-StoreFile $list
+  if (-not $ok) {
+    # A change that did not reach the file must not look saved. Say so, and
+    # re-read on the next tick so the note shows what the file really holds.
+    Set-Flash "Couldn't save that. Try again."
+    $script:LastStamp = $null
+  }
+  return $ok
+}
+
+function Write-StoreFile($list) {
   try {
     # A list we could not read is a list we must not replace.
     if ($script:ListUnreadable) {
@@ -542,13 +895,15 @@ function Write-Store($list) {
         section = $i.section
         slept = [bool]$i.slept
         sleptAt = $i.sleptAt
+        pinned = [bool]$i.pinned
       }
     }
     $obj = [ordered]@{ date = [string]$list.date; items = @($rows) }
     $json = ($obj | ConvertTo-Json -Depth 5)
     # Rolling backup of the last good list - so a flat rewrite after reboot
     # (or any other bad write) can be undone without digging through Temp.
-    if (Test-Path -LiteralPath $script:StorePath) {
+    # An empty file is never a backup: copying it would wipe the good one.
+    if ((Test-Path -LiteralPath $script:StorePath) -and (Get-Item -LiteralPath $script:StorePath -Force).Length -gt 2) {
       try {
         [System.IO.File]::Copy($script:StorePath, ($script:StorePath + '.prev'), $true)
       } catch {
@@ -586,6 +941,10 @@ function Read-Settings {
   # Missing or unreadable settings mean the defaults, never a stall.
   try {
     if (-not (Test-Path -LiteralPath $script:SettingsPath)) { return }
+    # This runs on every poll; parse only when the file actually changed.
+    $stamp = [System.IO.File]::GetLastWriteTimeUtc($script:SettingsPath).Ticks
+    if ($stamp -eq $script:SettingsStamp) { return }
+    $script:SettingsStamp = $stamp
     $raw = [System.IO.File]::ReadAllText($script:SettingsPath)
     if (-not $raw -or -not $raw.Trim()) { return }
     $j = $raw | ConvertFrom-Json
@@ -602,30 +961,38 @@ function Read-Settings {
   }
 }
 
-function Add-VaultTrail($removed) {
+function Add-VaultTrail($removed, [string]$day = '') {
   # One markdown file per day in the configured vault, appended to, so a second
   # brain ends up holding what actually got done. Off unless a path is set.
+  # The day is his day (it ends at 5 am), or the one given.
   if (-not $script:VaultPath) { return }
   if (-not $removed -or @($removed).Count -eq 0) { return }
   try {
     $folder = $script:VaultPath
     if ($script:VaultSubfolder) { $folder = Join-Path $folder $script:VaultSubfolder }
     if (-not (Test-Path -LiteralPath $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
-    $day = Get-Date -Format 'yyyy-MM-dd'
+    if (-not $day) { $day = Get-ListDay }
     $file = Join-Path $folder ($day + '.md')
     if (-not (Test-Path -LiteralPath $file)) {
       [System.IO.File]::WriteAllText($file, ("# Done - " + $day + "`r`n`r`n"), (New-Object System.Text.UTF8Encoding($false)))
     }
     $ids = @{}
-    foreach ($r in @($removed)) { $ids[[string]$r.id] = $true }
+    foreach ($r in @($removed)) { $ids[[string]$r.id] = $r }
     $lines = ''
     foreach ($r in @($removed)) {
       $stamp = ''
       if ($r.completedAt) {
         try { $stamp = ([datetime]$r.completedAt).ToLocalTime().ToString('HH:mm') + ' ' } catch {}
       }
+      # Indent by real depth among what is being filed, like appendVaultTrail.
       $indent = ''
-      if ($r.parentId -and $ids.ContainsKey([string]$r.parentId)) { $indent = '  ' }
+      $up = $r
+      $guard = 0
+      while ($up.parentId -and $ids.ContainsKey([string]$up.parentId) -and $guard -lt 20) {
+        $indent += '  '
+        $up = $ids[[string]$up.parentId]
+        $guard++
+      }
       $lines += ($indent + '- [x] ' + $stamp + [string]$r.label + "`r`n")
     }
     # Append, never rewrite: the file may be open in Obsidian right now.
@@ -637,18 +1004,30 @@ function Add-VaultTrail($removed) {
   }
 }
 
-function Add-Filed($removed) {
-  if (-not $removed -or @($removed).Count -eq 0) { return }
-  Add-VaultTrail $removed
+function Add-Filed($removed, [string]$day = '') {
+  # Returns $true only once every task is in the archive (or already was), so a
+  # caller takes tasks off the list only when they are safely filed.
+  if (-not $removed -or @($removed).Count -eq 0) { return $true }
   try {
     $existing = @()
     if (Test-Path -LiteralPath $script:FiledPath) {
       $raw = [System.IO.File]::ReadAllText($script:FiledPath)
-      if ($raw -and $raw.Trim()) { $existing = @(($raw | ConvertFrom-Json)) }
+      # An archive that will not parse is never rewritten: that would throw
+      # away every finished task in it. Refuse, and the tasks stay listed.
+      if ($raw -and $raw.Trim()) { $existing = @(($raw | ConvertFrom-Json -ErrorAction Stop)) }
     }
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
     $out = New-Object System.Collections.ArrayList
-    foreach ($e in $existing) { if ($null -ne $e) { [void]$out.Add($e) } }
+    # Filing is idempotent on (id, completedAt), like fileCompleted() in
+    # lib/store.mjs: a retry after a failed save never files the same tick twice.
+    $seen = @{}
+    foreach ($e in $existing) {
+      if ($null -eq $e) { continue }
+      [void]$out.Add($e)
+      $seen[([string]$e.id + '@' + [string]$e.completedAt)] = $true
+    }
+    $removed = @(@($removed) | Where-Object { -not $seen.ContainsKey(([string]$_.id + '@' + [string]$_.completedAt)) })
+    if ($removed.Count -eq 0) { return $true }
     foreach ($r in @($removed)) {
       [void]$out.Add([ordered]@{
         id = [string]$r.id; label = [string]$r.label
@@ -662,20 +1041,58 @@ function Add-Filed($removed) {
     # be silently thrown away on the next read.
     $json = ConvertTo-Json -InputObject @($out.ToArray()) -Depth 5
     $enc = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($script:FiledPath, $json, $enc)
+    # Whole file or nothing, like the list: a write cut off half way would
+    # leave an archive that never parses again.
+    $tmp = $script:FiledPath + '.' + $PID + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, $json, $enc)
+    if (Test-Path -LiteralPath $script:FiledPath) {
+      [System.IO.File]::Replace($tmp, $script:FiledPath, [NullString]::Value)
+    } else {
+      [System.IO.File]::Move($tmp, $script:FiledPath)
+    }
+    # Obsidian only after the archive has them, so a retry never writes a
+    # second line for the same tick.
+    Add-VaultTrail $removed $day
+    return $true
   } catch {
     Write-TrayLog ('file_archive_fail ' + $_.Exception.Message)
+    return $false
   }
 }
 
-function Invoke-Sweep($list) {
+function Test-OpenBelow($list, [string]$id) {
+  # Is anything under this item still open, at any depth? Mirrors the
+  # descendantsOf() check in sweepCompleted (lib/store.mjs).
+  $stack = New-Object System.Collections.Stack
+  $stack.Push($id)
+  $guard = 0
+  while ($stack.Count -gt 0 -and $guard -lt 5000) {
+    $guard++
+    $cur = [string]$stack.Pop()
+    foreach ($k in @($list.items)) {
+      if ([string]$k.parentId -eq $cur) {
+        if (-not $k.completed) { return $true }
+        $stack.Push([string]$k.id)
+      }
+    }
+  }
+  return $false
+}
+
+function Invoke-Sweep($list, [bool]$all = $false) {
   # Ticked items file themselves after the configured window, so the note shows
-  # what is LEFT instead of becoming a monument to what is done. Null = never.
-  if ($null -eq $script:FileAfterMinutes) { return $false }
+  # what is LEFT instead of becoming a monument to what is done. Null = never,
+  # which leaves them until "Clear completed tasks" ($all) files them by hand.
+  $script:PinnedReset = 0
+  $script:LastCleared = 0
+  $script:FileFailed = $false
+  if (-not $all -and $null -eq $script:FileAfterMinutes) { return $false }
   $keep = New-Object System.Collections.ArrayList
   $gone = New-Object System.Collections.ArrayList
+  $resets = New-Object System.Collections.ArrayList
   $filed = @{}
-  $cut = (Get-Date).ToUniversalTime().AddMinutes(-1 * $script:FileAfterMinutes)
+  if ($all) { $cut = [datetime]::MaxValue }
+  else { $cut = (Get-Date).ToUniversalTime().AddMinutes(-1 * $script:FileAfterMinutes) }
   foreach ($i in @($list.items)) {
     # Anything under something already filed goes with it, at any depth. The
     # list is in depth-first order, so a parent is always decided first.
@@ -685,16 +1102,24 @@ function Invoke-Sweep($list) {
       continue
     }
     if (-not $i.completed) { [void]$keep.Add($i); continue }
+    # A pinned task never leaves the list. Clearing by hand files a record of
+    # its tick and unticks it, ready for next time; the timed filing leaves it
+    # alone (owner, 2026-12-08). Its finished steps clear like any others.
+    if ($i.pinned) {
+      if ($all) {
+        [void]$gone.Add(@{ id = [string]$i.id; label = [string]$i.label; completed = $true;
+          completedAt = $i.completedAt; parentId = $null })
+        # Unticked only once the tick is filed (below).
+        [void]$resets.Add($i)
+      }
+      [void]$keep.Add($i); continue
+    }
     $when = $null
     if ($i.completedAt) { try { $when = ([datetime]$i.completedAt).ToUniversalTime() } catch {} }
     # No stamp means it predates the stamp, so it is already past the window.
     if ($null -eq $when -or $when -le $cut) {
-      # Never file a task out from under a step that is still open.
-      $openChild = $false
-      foreach ($kid in @($list.items)) {
-        if ($kid.parentId -eq $i.id -and -not $kid.completed) { $openChild = $true; break }
-      }
-      if ($openChild) { [void]$keep.Add($i); continue }
+      # Never file a task out from under work that is still open, however deep.
+      if (Test-OpenBelow $list ([string]$i.id)) { [void]$keep.Add($i); continue }
       [void]$gone.Add($i)
       $filed[[string]$i.id] = $true
     } else {
@@ -702,12 +1127,55 @@ function Invoke-Sweep($list) {
     }
   }
   if ($gone.Count -eq 0) { return $false }
+  # File first. If the archive cannot take them, nothing leaves the list:
+  # a task must always be in one file or the other.
+  if (-not (Add-Filed @($gone.ToArray()))) {
+    $script:FileFailed = $true
+    Set-Flash "Couldn't file finished tasks. Nothing was removed."
+    return $false
+  }
+  foreach ($p in $resets) {
+    $p.completed = $false
+    $p.completedAt = $null
+    $script:PinnedReset++
+  }
   # Filing everything is a real, deliberate empty list -- the work is archived,
   # not lost.
   if ($keep.Count -eq 0) { $script:AllowEmptyWrite = $true }
   $list.items = @($keep.ToArray())
-  Add-Filed @($gone.ToArray())
+  # Tasks that actually left the list; an unticked pinned task stayed.
+  $script:LastCleared = $gone.Count - $script:PinnedReset
   return $true
+}
+
+function Read-Filed {
+  # Everything already cleared off the list, newest first, for the Finished view.
+  try {
+    if (-not (Test-Path -LiteralPath $script:FiledPath)) { return @() }
+    $raw = [System.IO.File]::ReadAllText($script:FiledPath)
+    if (-not $raw -or -not $raw.Trim()) { return @() }
+    $all = @(($raw | ConvertFrom-Json) | Where-Object { $null -ne $_ -and $_.label })
+    # Newest clear first, but each clear keeps its own order, so a step still
+    # sits under the task it belonged to.
+    $batches = New-Object System.Collections.ArrayList
+    $current = $null; $stamp = $null
+    foreach ($e in $all) {
+      if ($null -eq $current -or [string]$e.filedAt -ne $stamp) {
+        $current = New-Object System.Collections.ArrayList
+        [void]$batches.Add($current)
+        $stamp = [string]$e.filedAt
+      }
+      [void]$current.Add($e)
+    }
+    $out = New-Object System.Collections.ArrayList
+    for ($k = $batches.Count - 1; $k -ge 0 -and $out.Count -lt 300; $k--) {
+      foreach ($e in $batches[$k]) { [void]$out.Add($e) }
+    }
+    return $out.ToArray()
+  } catch {
+    Write-TrayLog ('filed_read_fail ' + $_.Exception.Message)
+    return @()
+  }
 }
 
 function Sync-List([bool]$force = $false) {
@@ -725,9 +1193,35 @@ function Sync-List([bool]$force = $false) {
     }
     $script:LastStamp = $stamp
   } catch {}
-  $list = Read-Store
-  if (Invoke-Sweep $list) { [void](Write-Store $list) }
-  $script:List = $list
+  # A read can turn into a write (the 5 am roll, timed filing). Hold the lock
+  # through read and write, so that write never saves over a change the board
+  # or an AI tool made a moment earlier. Inside a locked action it is ours already.
+  $mine = $false
+  if (-not $script:LockHandle) { $mine = [bool](Enter-StoreLock 2000) }
+  try {
+    $list = Read-Store
+    $changed = $false
+    # The day turned over: file yesterday's ticks of every-day tasks under
+    # yesterday, then save them unticked.
+    if (@($script:RolledTicks).Count -gt 0 -and -not $script:ListUnreadable) {
+      if (-not (Add-Filed @($script:RolledTicks) $script:RolledDay)) { Write-TrayLog 'day_roll_file_fail' }
+      Write-TrayLog ('day_rolled pinned_unticked=' + @($script:RolledTicks).Count)
+      $script:RolledTicks = @()
+      $changed = $true
+    }
+    if (Invoke-Sweep $list) { $changed = $true }
+    if ($changed) {
+      if ($script:LockHandle) { [void](Write-Store $list) }
+      else {
+        # Someone else holds the list right now: show it, save on a later pass.
+        Write-TrayLog 'sync_write_deferred: list busy'
+        $script:LastStamp = $null
+      }
+    }
+    $script:List = $list
+  } finally {
+    if ($mine) { Exit-StoreLock }
+  }
   return $true
 }
 
@@ -748,7 +1242,15 @@ function Add-PriorityUnlocked([string]$label, [string]$parentId = $null) {
   if ($parentId) {
     $parent = $null
     foreach ($i in @($script:List.items)) { if ($i.id -eq $parentId) { $parent = $i; break } }
-    if ($null -eq $parent) { return }
+    if ($null -eq $parent) {
+      # The task this step was for is gone (cleared, removed, or changed on the
+      # board). Never drop what was typed: it goes on the list as its own task.
+      $parentId = $null
+      $script:SubtaskParentId = $null
+      Set-Flash 'That task is gone, so this went on the list.'
+    }
+  }
+  if ($parentId) {
     $parentDepth = 0
     if ($null -ne $parent.depth) { $parentDepth = [int]$parent.depth }
     if ($parentDepth -ge $script:MaxDepth) {
@@ -768,9 +1270,12 @@ function Add-PriorityUnlocked([string]$label, [string]$parentId = $null) {
   }
   $items = New-Object System.Collections.ArrayList
   foreach ($i in @($script:List.items)) { [void]$items.Add($i) }
-  [void]$items.Add(@{ id = New-Id; label = $value; completed = $false; completedAt = $null; parentId = $parentId; section = 'today'; slept = $false; sleptAt = $null; depth = 0 })
+  $newSec = if ($parentId) { 'today' } else { [string]$script:Day }
+  if (@('today', 'tomorrow', 'future') -notcontains $newSec) { $newSec = 'today' }
+  [void]$items.Add(@{ id = New-Id; label = $value; completed = $false; completedAt = $null; parentId = $parentId; section = $newSec; slept = $false; sleptAt = $null; pinned = $false; depth = 0 })
   $script:List.items = @(Invoke-Thread @($items.ToArray()))
-  [void](Write-Store $script:List)
+  # The add box is emptied only once this is really on disk.
+  $script:LastAddOk = [bool](Write-Store $script:List)
   Refresh-Note
 }
 
@@ -785,33 +1290,31 @@ function Rename-PriorityUnlocked([string]$id, [string]$label) {
 }
 
 function Toggle-PriorityUnlocked([string]$id) {
-  # Ticking a task ticks its whole thread; ticking the last open step finishes
-  # the task; reopening any step reopens it. Mirrors setDone() in lib/store.mjs.
+  # A tick is for the row you clicked. Ticking a task leaves its steps alone
+  # (owner, 2026-12-08: "clicking a parent shouldn't automatically click the
+  # children"). Ticking the last open step still finishes the task; un-ticking
+  # that step takes back only the finish it caused (same stamp), never a tick
+  # he gave the task himself. Mirrors setDone() in lib/store.mjs.
   [void](Sync-List $true)
   $item = $null
   foreach ($i in @($script:List.items)) { if ($i.id -eq $id) { $item = $i; break } }
   if ($null -eq $item) { return }
   $done = -not $item.completed
+  $prevStamp = [string]$item.completedAt
   $stamp = $null
   if ($done) { $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ') }
   $item.completed = $done
   $item.completedAt = $stamp
-  # Down: the whole thread beneath it, however deep.
-  foreach ($kid in @(Get-Descendants $item.id)) {
-    $kid.completed = $done
-    $kid.completedAt = $stamp
-  }
-  # Up: each ancestor is done only while every one of ITS children is, and
-  # reopening anything reopens the line above it all the way to the top.
   foreach ($parent in @(Get-Ancestors $item)) {
-    $allDone = $true
-    foreach ($kid in @(Get-Children $parent.id)) { if (-not $kid.completed) { $allDone = $false; break } }
-    $parent.completed = $allDone
-    if ($allDone) {
-      if (-not $parent.completedAt) {
-        $parent.completedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-      }
+    if ($done) {
+      $allDone = $true
+      foreach ($kid in @(Get-Children $parent.id)) { if (-not $kid.completed) { $allDone = $false; break } }
+      if (-not $allDone -or $parent.completed) { break }
+      $parent.completed = $true
+      $parent.completedAt = $stamp
     } else {
+      if (-not $parent.completed -or -not $prevStamp -or [string]$parent.completedAt -ne $prevStamp) { break }
+      $parent.completed = $false
       $parent.completedAt = $null
     }
   }
@@ -937,7 +1440,7 @@ function Remove-PriorityUnlocked([string]$id) {
 # racing another window and losing whichever edit finishes second.
 function Invoke-Locked([scriptblock]$work) {
   if (-not (Enter-StoreLock)) {
-    Set-Flash 'Another window is mid-change. Nothing altered - try again.'
+    Set-Flash 'Busy saving. Try that again.'
     Refresh-Note
     return
   }
@@ -991,6 +1494,66 @@ function Set-SleptUnlocked([string]$id, [bool]$slept) {
 }
 function Set-Slept([string]$id, [bool]$slept) {
   Invoke-Locked { Set-SleptUnlocked $id $slept }
+}
+function Set-PinnedUnlocked([string]$id, [bool]$pinned) {
+  # A pin belongs to the task, and a pinned task leads its group. Ticking it
+  # does not unpin it; clearing completed tasks unticks it and keeps it.
+  [void](Sync-List $true)
+  $item = $null
+  foreach ($i in @($script:List.items)) { if ($i.id -eq $id) { $item = $i; break } }
+  if ($null -eq $item -or $item.parentId) { return }
+  $item.pinned = $pinned
+  $script:List.items = @(Invoke-Thread @($script:List.items))
+  [void](Write-Store $script:List)
+  Refresh-Note
+}
+function Set-Pinned([string]$id, [bool]$pinned) {
+  Invoke-Locked { Set-PinnedUnlocked $id $pinned }
+}
+function Clear-CompletedUnlocked {
+  # Everything ticked leaves the list, into the archive and the Obsidian day
+  # file. Ticked items stay put until he asks for this (owner, 2026-12-08).
+  [void](Sync-List $true)
+  $script:LastCleared = 0
+  # A list that could not be read is never rewritten, so clearing it would only
+  # file the same tasks again on every click.
+  if ($script:ListUnreadable) {
+    Set-Flash 'List unreadable, so nothing cleared.'
+    Refresh-Note
+    return
+  }
+  $anyTicked = $false
+  foreach ($i in @($script:List.items)) { if ($i.completed -and -not $i.pinned) { $anyTicked = $true; break } }
+  if (Invoke-Sweep $script:List $true) { [void](Write-Store $script:List) }
+  # The archive refused them: they are all still listed, and the note has said so.
+  if ($script:FileFailed) { Refresh-Note; return }
+  $n = $script:LastCleared
+  $reset = $script:PinnedReset
+  if ($n -gt 0) {
+    $msg = $(if ($n -eq 1) { 'Cleared 1 task.' } else { 'Cleared ' + $n + ' tasks.' })
+    if ($reset -gt 0) { $msg += ' Pinned ones unticked.' }
+    Set-Flash $msg
+  } elseif ($reset -gt 0) {
+    Set-Flash 'Pinned tasks unticked.'
+  } elseif ($anyTicked) {
+    Set-Flash 'Tasks with open steps stay.'
+  } else {
+    Set-Flash 'Nothing completed to clear.'
+  }
+  Refresh-Note
+}
+function Clear-Completed {
+  Invoke-Locked { Clear-CompletedUnlocked }
+}
+function Get-CompletedCount {
+  # What "Clear completed tasks" would actually act on: ticked with nothing open
+  # beneath it (it leaves), or ticked and pinned (it stays, unticked). A ticked
+  # task with an open step stays as it is.
+  $n = 0
+  foreach ($i in @($script:List.items)) {
+    if ($i.completed -and ($i.pinned -or -not (Test-OpenBelow $script:List ([string]$i.id)))) { $n++ }
+  }
+  return $n
 }
 function Remove-Priority([string]$id) {
   Invoke-Locked { Remove-PriorityUnlocked $id }
@@ -1143,6 +1706,23 @@ $script:SleepOpen = $false
 $script:SleepRect = $null
 $script:SleepHeadRect = $null
 $script:PaintError = $null
+# Which list the note is showing: 'list' (today's work), 'sleeping', or
+# 'finished' (what has been cleared). The last two open from the ... menu.
+$script:View = 'list'
+# Which day the list shows: today, tomorrow or later. The arrows on the count
+# line step between them so tomorrow can be planned ahead (owner, 2026-12-08).
+$script:Day = 'today'
+$script:DayOrder = @('today', 'tomorrow', 'future')
+$script:FiledRows = @()
+$script:HoverPin = $false
+$script:HoverClear = $false
+$script:HoverMenu = $false
+$script:HoverBackList = $false
+$script:ClearRect = $null
+$script:MenuRect = $null
+$script:BackListRect = $null
+$script:TipText = ''
+$script:LastCleared = 0
 
 function Get-Indent([int]$depth) {
   # The first step in is full width; deeper ones narrow, so a six-level thread
@@ -1158,7 +1738,7 @@ function Get-Indent([int]$depth) {
 }
 
 function Get-TextWidth([int]$depth = 0) {
-  $actions = 3 * $ACTION_SLOT
+  $actions = 4 * $ACTION_SLOT
   if ($WAKE_W + $ACTION_SLOT -gt $actions) { $actions = $WAKE_W + $ACTION_SLOT }
   $w = $script:WinW - (2 * $PAD) - $CHECK - $CHECK_GAP - $actions
   return ($w - (Get-Indent $depth))
@@ -1170,12 +1750,13 @@ function Get-RowLeft($row) {
   return ($PAD + (Get-Indent $depth))
 }
 
-# Three equal hit-boxes on the right of a row: kill, plus, sleep. Drawing and
-# clicking use the same boxes, or the glyphs drift off the click.
+# Four equal hit-boxes on the right of a row: kill, plus, sleep, pin. Drawing
+# and clicking use the same boxes, or the glyphs drift off the click.
 function Get-ActionRect($row, [string]$which) {
   $index = 0
   if ($which -eq 'plus') { $index = 1 }
   elseif ($which -eq 'sleep') { $index = 2 }
+  elseif ($which -eq 'pin') { $index = 3 }
   $x = $script:WinW - $PAD - (($index + 1) * $ACTION_SLOT)
   $y = 0; $h = $ROW_MIN_H
   if ($null -ne $row) { $y = [int]$row.y; $h = [int]$row.h }
@@ -1202,6 +1783,75 @@ function Draw-Centered($g, [string]$text, $font, $brush, $rect) {
   $x = [single]([int]$rect.X + (($w - $sz.Width) / 2))
   $y = [single]([int]$rect.Y + (($h - $sz.Height) / 2))
   [void]$g.DrawString($text, $font, $brush, $x, $y)
+}
+
+function Draw-Glyph($g, [string]$kind, $rect, [System.Drawing.Color]$ink, [System.Drawing.Color]$under) {
+  # The small controls are drawn as shapes, not typed characters. A "+" from the
+  # font sat high and thin next to the "x" (owner: "looks gross"); shapes
+  # centre exactly in their box and match each other's weight.
+  # Every number is cast to [single]: PowerShell otherwise picks the wrong
+  # DrawLine overload, and that exception is the red X over the whole note.
+  if ($null -eq $g -or $null -eq $rect) { return }
+  $cx = [single]($rect.X + ($rect.Width / 2.0))
+  $cy = [single]($rect.Y + ($rect.Height / 2.0))
+  $pen = New-Object System.Drawing.Pen($ink, [single]1.6)
+  $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+  $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+  $ink2 = New-Object System.Drawing.SolidBrush($ink)
+  $hole = New-Object System.Drawing.SolidBrush($under)
+  $state = $g.Save()
+  try {
+    switch ($kind) {
+      'plus' {
+        $g.DrawLine($pen, [single]($cx - 5), $cy, [single]($cx + 5), $cy)
+        $g.DrawLine($pen, $cx, [single]($cy - 5), $cx, [single]($cy + 5))
+      }
+      'kill' {
+        $g.DrawLine($pen, [single]($cx - 4), [single]($cy - 4), [single]($cx + 4), [single]($cy + 4))
+        $g.DrawLine($pen, [single]($cx - 4), [single]($cy + 4), [single]($cx + 4), [single]($cy - 4))
+      }
+      'dots' {
+        foreach ($dx in @(-6, 0, 6)) {
+          $g.FillEllipse($ink2, [single]($cx + $dx - 1.7), [single]($cy - 1.7), [single]3.4, [single]3.4)
+        }
+      }
+      'sleep' {
+        # A crescent moon: the full disc, then the background bitten out of it.
+        $g.FillEllipse($ink2, [single]($cx - 5.5), [single]($cy - 5.5), [single]11, [single]11)
+        $g.FillEllipse($hole, [single]($cx - 1.5), [single]($cy - 8), [single]10, [single]10)
+      }
+      'pin' {
+        # A pushpin leaning right.
+        $g.TranslateTransform($cx, $cy)
+        $g.RotateTransform([single]40)
+        $g.FillRectangle($ink2, [single]-2.6, [single]-6.5, [single]5.2, [single]5)
+        $g.DrawLine($pen, [single]-4.6, [single]-1.2, [single]4.6, [single]-1.2)
+        $needle = New-Object System.Drawing.Pen($ink, [single]1.3)
+        $needle.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $g.DrawLine($needle, [single]0, [single]-1, [single]0, [single]6.5)
+        $needle.Dispose()
+      }
+      'prev' {
+        $g.DrawLine($pen, [single]($cx + 2), [single]($cy - 5), [single]($cx - 3), $cy)
+        $g.DrawLine($pen, [single]($cx - 3), $cy, [single]($cx + 2), [single]($cy + 5))
+      }
+      'next' {
+        $g.DrawLine($pen, [single]($cx - 2), [single]($cy - 5), [single]($cx + 3), $cy)
+        $g.DrawLine($pen, [single]($cx + 3), $cy, [single]($cx - 2), [single]($cy + 5))
+      }
+      'clear' {
+        # A circular arrow: clear what is done and start the list fresh.
+        $arrow = New-Object System.Drawing.Pen($ink, [single]1.6)
+        $arrow.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $arrow.CustomEndCap = New-Object System.Drawing.Drawing2D.AdjustableArrowCap([single]2.6, [single]2.6, $true)
+        $g.DrawArc($arrow, [single]($cx - 5.5), [single]($cy - 5.5), [single]11, [single]11, [single]-60, [single]290)
+        $arrow.Dispose()
+      }
+    }
+  } finally {
+    $g.Restore($state)
+    $pen.Dispose(); $ink2.Dispose(); $hole.Dispose()
+  }
 }
 
 function Get-HeadHeight($g) {
@@ -1242,9 +1892,9 @@ function Measure-Rows($g) {
   $top = $PAD + (Get-HeadHeight $g) + $TALLY_H
   # The strip the rows live in: below the tally, above the add box.
   $script:ViewTop = $top
-  $sleepBar = 0
-  if ((Get-SleepingCount) -gt 0) { $sleepBar = $SLEEP_BAR_H }
-  $script:ViewBottom = $popup.ClientSize.Height - $PAD - $FOOT_H - 6 - $ADD_H - 4 - $sleepBar
+  # Sleeping tasks no longer sit in a bar at the bottom (owner, 2026-12-08);
+  # they open from the ... menu.
+  $script:ViewBottom = $popup.ClientSize.Height - $PAD - $FOOT_H - 6 - $ADD_H - 4
   if ($script:ViewBottom -lt ($top + 20)) { $script:ViewBottom = $top + 20 }
   # Clamp against the previous frame's measurements. One frame of lag is
   # invisible and it saves laying every row out twice.
@@ -1254,18 +1904,53 @@ function Measure-Rows($g) {
   if ($script:ScrollY -lt 0) { $script:ScrollY = 0 }
   $y = $top
   $seenSection = @{}
-  foreach ($i in @($script:List.items)) {
-    if ($i.slept) { continue }
+  if ($script:View -eq 'finished') {
+    # What has been cleared, newest first, under a heading per day.
+    $seenDay = @{}
+    $filedIds = @{}
+    foreach ($e in @($script:FiledRows)) { $filedIds[[string]$e.id] = $true }
+    foreach ($e in @($script:FiledRows)) {
+      $day = ''
+      try {
+        $when = if ($e.completedAt) { $e.completedAt } else { $e.filedAt }
+        $day = ([datetime]$when).ToLocalTime().ToString('ddd MMM d').ToUpper()
+      } catch {}
+      $header = $null
+      if ($day -and -not $seenDay.ContainsKey($day)) { $seenDay[$day] = $true; $header = $day }
+      if ($header) { $y += $SECTION_H }
+      $depth = 0
+      if ($e.parentId -and $filedIds.ContainsKey([string]$e.parentId)) { $depth = 1 }
+      $w = Get-TextWidth $depth
+      if ($w -lt 60) { $w = 60 }
+      $h = if ($depth -gt 0) { $ROW_MIN_H - 6 } else { $ROW_MIN_H }
+      try {
+        $size = $g.MeasureString([string]$e.label, $F.RowDone, $w)
+        $needed = [int][Math]::Ceiling($size.Height) + 12
+        if ($needed -gt $h) { $h = $needed }
+      } catch {}
+      $item = @{ id = [string]$e.id; label = [string]$e.label; completed = $true; parentId = $e.parentId; slept = $false; pinned = $false }
+      [void]$rows.Add(@{ id = ('filed-' + $rows.Count); item = $item; y = ($y - $script:ScrollY); h = $h; depth = $depth; child = ($depth -gt 0); header = $header; filed = $true })
+      $y += $h + $ROW_GAP_Y
+    }
+    $script:Rows = @($rows.ToArray())
+    $script:ContentBottom = $y
+    return $y
+  }
+  $source = if ($script:View -eq 'list') { @(Get-DayItems) } else { @($script:List.items) }
+  foreach ($i in $source) {
+    # The list view shows what is awake; the sleeping view shows only what is not.
+    if ([bool]$i.slept -ne ($script:View -eq 'sleeping')) { continue }
     $depth = 0
     if ($null -ne $i.depth) { $depth = [int]$i.depth }
     # A header appears once, above the first task of its group. "Today" is not
     # drawn when nothing else exists -- an unheaded list is the common case.
     $header = $null
-    if ($depth -eq 0) {
+    if ($depth -eq 0 -and $script:View -eq 'list') {
       $sec = [string]$i.section
       if (-not $seenSection.ContainsKey($sec)) {
         $seenSection[$sec] = $true
-        if ($sec -ne 'today' -or $script:HasOtherSections) { $header = $sec }
+        # One day per page now, so the day name lives on the count line instead.
+        $header = $null
       }
     }
     if ($header) { $y += $SECTION_H }
@@ -1283,31 +1968,6 @@ function Measure-Rows($g) {
     [void]$rows.Add(@{ id = $i.id; item = $i; y = ($y - $script:ScrollY); h = $h; depth = $depth; child = ($depth -gt 0); header = $header })
     $y += $h + $ROW_GAP_Y
   }
-  if ($script:SleepOpen) {
-    $sleepHead = $false
-    foreach ($i in @($script:List.items)) {
-      if (-not $i.slept) { continue }
-      $depth = 0
-      if ($null -ne $i.depth) { $depth = [int]$i.depth }
-      $header = $null
-      if ($depth -eq 0 -and -not $sleepHead) {
-        $header = 'sleeping'
-        $sleepHead = $true
-      }
-      if ($header) { $y += $SECTION_H }
-      $w = Get-TextWidth $depth
-      if ($w -lt 60) { $w = 60 }
-      $font = if ($i.completed) { $F.RowDone } else { $F.Row }
-      $h = if ($depth -gt 0) { $ROW_MIN_H - 6 } else { $ROW_MIN_H }
-      try {
-        $size = $g.MeasureString([string]$i.label, $font, $w)
-        $needed = [int][Math]::Ceiling($size.Height) + 12
-        if ($needed -gt $h) { $h = $needed }
-      } catch {}
-      [void]$rows.Add(@{ id = $i.id; item = $i; y = ($y - $script:ScrollY); h = $h; depth = $depth; child = ($depth -gt 0); header = $header })
-      $y += $h + $ROW_GAP_Y
-    }
-  }
   $script:Rows = @($rows.ToArray())
   $script:ContentBottom = $y
   # The window is sized from the UNSCROLLED height, or scrolling down would
@@ -1316,11 +1976,8 @@ function Measure-Rows($g) {
 }
 
 function Get-ChromeFloor {
-  # Below this, the SLEEPING bar sits on the only visible row. A height saved
-  # before that bar existed can be too short; grow just enough, never restyle.
-  $sleepBar = 0
-  if ((Get-SleepingCount) -gt 0) { $sleepBar = $SLEEP_BAR_H }
-  return ($PAD + $HEAD_H + $TALLY_H + $ROW_MIN_H + $sleepBar + 8 + $ADD_H + 6 + $FOOT_H + $PAD)
+  # The smallest the note may be: header, tally, one row, the add box.
+  return ($PAD + $HEAD_H + $TALLY_H + $ROW_MIN_H + 8 + $ADD_H + 6 + $FOOT_H + $PAD)
 }
 
 function Measure-Height {
@@ -1333,28 +1990,49 @@ function Measure-Height {
   } finally {
     if ($null -ne $g) { $g.Dispose() }
   }
-  if (@($script:List.items).Count -eq 0) { $bottom += 34 }
-  $sleepBar = 0
-  if ((Get-SleepingCount) -gt 0) { $sleepBar = $SLEEP_BAR_H }
-  return ($bottom + 8 + $ADD_H + 6 + $FOOT_H + $PAD + $sleepBar)
+  if (@($script:Rows).Count -eq 0) { $bottom += 34 }
+  return ($bottom + 8 + $ADD_H + 6 + $FOOT_H + $PAD)
+}
+
+function Get-DayItems {
+  # What one day's page holds, in order. A pinned task is an every-day task
+  # (owner, 2026-12-08): it lives on Today and shows on Tomorrow too, where it
+  # is drawn unticked -- tomorrow has not happened yet -- as a stand-in row
+  # (preview) for the same task.
+  $out = New-Object System.Collections.ArrayList
+  $root = $null
+  foreach ($i in @($script:List.items)) {
+    if (-not $i.parentId) { $root = $i }
+    if ([string]$i.section -eq $script:Day) { [void]$out.Add($i); continue }
+    if ($script:Day -eq 'tomorrow' -and $null -ne $root -and $root.pinned -and [string]$root.section -eq 'today') {
+      $copy = @{}
+      foreach ($k in @($i.Keys)) { $copy[$k] = $i[$k] }
+      $copy.completed = $false
+      $copy.completedAt = $null
+      $copy.preview = $true
+      [void]$out.Add($copy)
+    }
+  }
+  # NOT ", @(...)": callers wrap this in @().
+  return $out.ToArray()
 }
 
 function Get-Remaining {
-  # Only today's work counts. Parking something for later must not make the
+  # Only this page's work counts. Parking something for later must not make the
   # number go up -- that would defeat the point of parking it.
   $n = 0
-  foreach ($i in @($script:List.items)) {
+  foreach ($i in @(Get-DayItems)) {
     if ($i.slept) { continue }
-    if (-not $i.completed -and [string]$i.section -eq 'today') { $n++ }
+    if (-not $i.completed) { $n++ }
   }
   return $n
 }
 
 function Get-TodayCount {
   $n = 0
-  foreach ($i in @($script:List.items)) {
+  foreach ($i in @(Get-DayItems)) {
     if ($i.slept) { continue }
-    if ([string]$i.section -eq 'today') { $n++ }
+    $n++
   }
   return $n
 }
@@ -1551,16 +2229,31 @@ function Place-Popup {
   return ,@($x, $y, $script:WinW, $winH)
 }
 
+function Test-NoteMinimized {
+  try { return ($popup.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) } catch { return $false }
+}
+
 function Force-PopupOnScreen([int]$x, [int]$y, [int]$w, [int]$h) {
+  # The note is a regular window on the taskbar now (owner, 2026-12-08), so
+  # no topmost band: this only makes sure it landed where Place-Popup asked.
+  if (-not $script:HasNative -or (Test-NoteMinimized)) { return }
+  try {
+    $hw = $popup.Handle
+    if ($hw -eq [IntPtr]::Zero) { return }
+    # SWP_NOZORDER | SWP_NOACTIVATE
+    [void][RiahTodo.Native]::SetWindowPos($hw, [IntPtr]::Zero, $x, $y, $w, $h, [uint32](0x0004 -bor 0x0010))
+  } catch {}
+}
+
+function Raise-Note {
+  # In front of whatever is there, without staying on top afterwards.
   if (-not $script:HasNative) { return }
   try {
     $hw = $popup.Handle
     if ($hw -eq [IntPtr]::Zero) { return }
-    $topMost = New-Object IntPtr(-1)
-    [void][RiahTodo.Native]::SetWindowPos($hw, $topMost, $x, $y, $w, $h, [uint32](0x0040 -bor 0x0010))
-    # Assert the topmost band twice: among topmost windows the last to ask wins,
-    # and one ask while placing is not enough (Task Manager is topmost too).
-    [void][RiahTodo.Native]::SetWindowPos($hw, $topMost, 0, 0, 0, 0, [uint32](0x0001 -bor 0x0002 -bor 0x0040 -bor 0x0010))
+    $flags = [uint32](0x0001 -bor 0x0002 -bor 0x0010)
+    [void][RiahTodo.Native]::SetWindowPos($hw, (New-Object IntPtr(-1)), 0, 0, 0, 0, $flags)
+    [void][RiahTodo.Native]::SetWindowPos($hw, (New-Object IntPtr(-2)), 0, 0, 0, 0, $flags)
   } catch {}
 }
 
@@ -1578,7 +2271,10 @@ function Test-PopupShown {
 function Refresh-Note {
   Update-TrayIcon
   Clear-TrayTip
-  if (Test-PopupShown) {
+  if ($script:View -eq 'finished') { $script:FiledRows = @(Read-Filed) }
+  # Nothing to show any more in a side view: go back to the list.
+  if ($script:View -eq 'sleeping' -and (Get-SleepingCount) -eq 0) { $script:View = 'list'; $script:ScrollY = 0 }
+  if ((Test-PopupShown) -and -not (Test-NoteMinimized)) {
     try {
       $want = Place-Popup
       Force-PopupOnScreen $want[0] $want[1] $want[2] $want[3]
@@ -1595,15 +2291,14 @@ function Show-Note {
   try {
     Clear-TrayTip
     [void](Sync-List $false)
+    if (Test-NoteMinimized) { $popup.WindowState = [System.Windows.Forms.FormWindowState]::Normal }
     $want = Place-Popup
     $script:PopupOpen = $true
-    $popup.TopMost = $false
-    $popup.TopMost = $true
     $popup.Invalidate()
     $popup.Show()
     Force-PopupOnScreen $want[0] $want[1] $want[2] $want[3]
-    # It takes focus on purpose: that is what lets him type, and what makes a
-    # click anywhere else close it.
+    Raise-Note
+    # It takes focus so he can type straight away.
     try { $popup.Activate(); $addBox.Focus() | Out-Null } catch {}
     $script:ShownAt = Get-Date
     Write-TrayLog ('show_ok ' + $script:LastPlace)
@@ -1614,16 +2309,14 @@ function Show-Note {
 }
 
 function Dismiss-Note {
+  # The X now minimizes to the taskbar: Riah To-Do is a program that stays up
+  # (owner, 2026-12-08). Quit lives in the ... menu.
   # A half-typed rename is saved, not thrown away, when the note goes.
   if ($script:EditId) { Stop-Edit $true }
   $script:PopupOpen = $false
   $script:HiddenAt = Get-Date
-  # Deliberately NOT Reset-AddBox: closing the note to copy something and coming
-  # back must not dump you at the top level -- an auto-reset to the top thread
-  # would annoy anyone mid-flow. Clear only the typed text.
-  $addBox.Text = Get-AddHint
-  $addBox.ForeColor = $C.Faint
-  try { $popup.Hide() } catch {}
+  Set-HoverTip ''
+  try { $popup.WindowState = [System.Windows.Forms.FormWindowState]::Minimized } catch {}
 }
 
 function Toggle-Note {
@@ -1658,9 +2351,26 @@ function Open-Board([string]$hash = '') {
 }
 
 function Quit-Tray {
+  if ($script:Quitting) { return }
+  $script:Quitting = $true
+  if ($script:EditId) { try { Stop-Edit $true } catch {} }
   try { $fileTimer.Stop(); $awayTimer.Stop() } catch {}
   try { $notify.Visible = $false; $notify.Dispose() } catch {}
+  try { if ($script:ShowSignal) { $script:ShowSignal.Dispose(); $script:ShowSignal = $null } } catch {}
   [System.Windows.Forms.Application]::Exit()
+}
+
+function Show-NoteMinimized {
+  # Up on the taskbar but not in the way: used after an update restart.
+  try {
+    [void](Sync-List $false)
+    [void](Place-Popup)
+    $popup.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+    $popup.Show()
+    $script:PopupOpen = $false
+    $script:HiddenAt = Get-Date
+    Write-TrayLog 'show_minimized'
+  } catch { Write-TrayLog ('show_min_fail ' + $_.Exception.Message) }
 }
 
 function Restart-ForUpdate {
@@ -1671,6 +2381,9 @@ function Restart-ForUpdate {
   try { $fileTimer.Stop(); $awayTimer.Stop() } catch {}
   try { $notify.Visible = $false; $notify.Dispose() } catch {}
   try { if ($script:Mutex) { [void]$script:Mutex.ReleaseMutex(); $script:Mutex.Dispose() } } catch {}
+  try { if ($script:ShowSignal) { $script:ShowSignal.Dispose() } } catch {}
+  # Minimized stays minimized: an update must not pop the window up unasked.
+  if (Test-NoteMinimized) { $env:RIAH_TODO_START_MIN = '1' } else { $env:RIAH_TODO_START_MIN = '' }
   try {
     Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
       '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA',
@@ -1681,17 +2394,36 @@ function Restart-ForUpdate {
 }
 
 # --- the note itself ---
-$popup = New-Object System.Windows.Forms.Form
+# NoteForm (in the kept native build) carries the minimize style, so the
+# taskbar button minimizes and restores this borderless window.
+if ('RiahTodo.NoteForm' -as [type]) { $popup = New-Object RiahTodo.NoteForm }
+else { $popup = New-Object System.Windows.Forms.Form }
 $popup.Text = 'Riah To-Do'
 $popup.FormBorderStyle = 'None'
-$popup.ShowInTaskbar = $false
+# On the taskbar like any program, and not pinned above other windows.
+$popup.ShowInTaskbar = $true
+$popup.MinimizeBox = $true
 $popup.StartPosition = 'Manual'
-$popup.TopMost = $true
+$popup.TopMost = $false
+$script:AppIconPath = Join-Path $script:Root 'assets\riah-todo.ico'
+if (Test-Path -LiteralPath $script:AppIconPath) {
+  try { $popup.Icon = New-Object System.Drawing.Icon($script:AppIconPath) } catch {}
+}
 $popup.BackColor = $C.Bg
 $popup.KeyPreview = $true
 $db = $popup.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic')
 if ($db) { $db.SetValue($popup, $true, $null) }
 [void]$popup.Handle
+# The taskbar button's identity: To-Do icon, and a pin that relaunches the note.
+if (-not $script:ShotPath -and ('RiahTodo.AppIdentity' -as [type])) {
+  try {
+    $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $vbs = Join-Path $PSScriptRoot 'tray-hidden.vbs'
+    $relaunch = '"' + $wscript + '" //B //Nologo "' + $vbs + '"'
+    $hr = [RiahTodo.AppIdentity]::SetWindow($popup.Handle, $script:AppId, $relaunch, ($script:AppIconPath + ',0'), 'Riah To-Do')
+    Write-TrayLog ('appid_window hr=' + $hr)
+  } catch { Write-TrayLog ('appid_window_fail ' + $_.Exception.Message) }
+}
 # Win11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE=33, round=2).
 # No-op on Win10 -- the attribute does not exist there, so the call fails
 # silently and the form keeps its square corners. Guarded so a failure
@@ -1719,8 +2451,16 @@ $popup.Controls.Add($addBox)
 # new task of its own.
 $script:SubtaskParentId = $null
 
+function Get-DayHint {
+  switch ($script:Day) {
+    'tomorrow' { return 'Add for tomorrow' }
+    'future'   { return 'Add for later' }
+    default    { return $ADD_HINT }
+  }
+}
+
 function Get-AddHint {
-  if (-not $script:SubtaskParentId) { return $ADD_HINT }
+  if (-not $script:SubtaskParentId) { return (Get-DayHint) }
   foreach ($i in @($script:List.items)) {
     if ($i.id -eq $script:SubtaskParentId) {
       $label = [string]$i.label
@@ -1728,7 +2468,7 @@ function Get-AddHint {
       return ('Add a step to ' + $label)
     }
   }
-  return $ADD_HINT
+  return (Get-DayHint)
 }
 
 function Reset-AddBox {
@@ -1848,7 +2588,15 @@ $addBox.add_KeyDown({
     $e.SuppressKeyPress = $true
     $value = $addBox.Text.Trim()
     $parent = $script:SubtaskParentId
-    if ($value -and $value -ne (Get-AddHint)) { Add-Priority $value $parent }
+    # Something new belongs on the list, so show the list it went onto.
+    if ($value -and $value -ne (Get-AddHint) -and $script:View -ne 'list') { $script:View = 'list'; $script:ScrollY = 0 }
+    if ($value -and $value -ne (Get-AddHint)) {
+      $script:LastAddOk = $false
+      Add-Priority $value $parent
+      # Not saved (busy, full, or the file refused it): keep the words in the
+      # box so nothing typed is lost; the note has already said why.
+      if (-not $script:LastAddOk) { return }
+    }
     $addBox.ForeColor = $C.Text
     $addBox.Text = ''
     # Stay in the same thread: adding one step usually means adding the next.
@@ -1856,16 +2604,63 @@ $addBox.add_KeyDown({
   }
   if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
     $e.SuppressKeyPress = $true
-    # Esc backs out of the thread first, and only then closes the note.
+    # Esc backs out of the thread, then out of a side view, then clears what
+    # was typed. It never hides the window -- this is a program that stays up.
     if ($script:SubtaskParentId) { Reset-AddBox; $popup.Invalidate(); return }
-    Dismiss-Note
+    if ($script:View -ne 'list') { Set-View 'list'; return }
+    Reset-AddBox
+    $popup.Invalidate()
   }
 })
 
 $popup.add_KeyDown({
   param($s, $e)
-  if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { Dismiss-Note }
+  if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape -and $script:View -ne 'list') {
+    Set-View 'list'
+    # Handled here, so the add box does not also clear what is typed in it.
+    $e.Handled = $true
+    $e.SuppressKeyPress = $true
+  }
+  # Alt+Left / Alt+Right step between today, tomorrow and later.
+  if ($e.Alt -and ($e.KeyCode -eq [System.Windows.Forms.Keys]::Left -or $e.KeyCode -eq [System.Windows.Forms.Keys]::Right)) {
+    Step-Day $(if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Right) { 1 } else { -1 })
+    $e.Handled = $true
+    $e.SuppressKeyPress = $true
+  }
 })
+
+function Get-DayName([string]$day) {
+  switch ($day) { 'tomorrow' { 'TOMORROW' } 'future' { 'LATER' } default { 'TODAY' } }
+}
+
+function Set-Day([string]$day) {
+  if ($script:DayOrder -notcontains $day) { return }
+  if ($script:EditId) { Stop-Edit $true }
+  $script:Day = $day
+  $script:View = 'list'
+  $script:ScrollY = 0
+  $script:HoverId = $null
+  # The box is still showing its hint (nothing typed): swap it for this day's.
+  $typed = ($addBox.Text -and $addBox.ForeColor -ne $C.Faint)
+  $script:SubtaskParentId = $null
+  if (-not $typed) { $addBox.Text = Get-AddHint; $addBox.ForeColor = $C.Faint }
+  Refresh-Note
+}
+
+function Step-Day([int]$dir) {
+  $at = [Array]::IndexOf($script:DayOrder, $script:Day) + $dir
+  if ($at -lt 0 -or $at -ge $script:DayOrder.Count) { return }
+  Set-Day $script:DayOrder[$at]
+}
+
+function Set-View([string]$view) {
+  if ($script:EditId) { Stop-Edit $true }
+  $script:View = $view
+  $script:ScrollY = 0
+  $script:HoverId = $null
+  if ($view -eq 'finished') { $script:FiledRows = @(Read-Filed) }
+  Refresh-Note
+}
 
 function Draw-Check($g, [int]$x, [int]$y, [bool]$done, [bool]$hot) {
   $box = New-Object System.Drawing.Rectangle($x, $y, $CHECK, $CHECK)
@@ -1917,12 +2712,17 @@ $script:PaintNote = {
   [void]$g.DrawString('To-Do', $F.Product, $bText,
     ($PAD + $riahSize.Width - 4), ($y + $riahSize.Height - $prodSize.Height - 1))
 
-  # Close corner -- the note is sticky, so it needs an obvious way out.
-  $script:CloseRect = New-Object System.Drawing.Rectangle(($script:WinW - $PAD - 18), $y, 18, 18)
-  $closeCol = if ($script:HoverClose) { $C.Hot } else { $C.Faint }
-  $bClose = New-Object System.Drawing.SolidBrush($closeCol)
-  [void]$g.DrawString('x', $F.Kill, $bClose, ($script:CloseRect.X + 4), ($script:CloseRect.Y + 1))
-  $bClose.Dispose()
+  # Top right: the ... menu and x (minimize). Same box size, same centre line,
+  # drawn as shapes so they match. "Clear completed tasks" lives only in the
+  # ... menu, not as a button of its own (owner, 2026-12-08).
+  $btnY = $y + [int](($headH - 22) / 2) - 1
+  $script:CloseRect = New-Object System.Drawing.Rectangle(($script:WinW - $PAD - 20), $btnY, 22, 22)
+  $script:MenuRect = New-Object System.Drawing.Rectangle(($script:CloseRect.X - 26), $btnY, 22, 22)
+  $script:ClearRect = $null
+  $menuCol = if ($script:HoverMenu) { $C.Brand } else { $C.Dim }
+  Draw-Glyph $g 'dots' $script:MenuRect $menuCol $C.Bg
+  $closeCol = if ($script:HoverClose) { $C.Hot } else { $C.Dim }
+  Draw-Glyph $g 'kill' $script:CloseRect $closeCol $C.Bg
 
   $y += $headH
   $hard = New-Object System.Drawing.Pen($C.Hard, 2)
@@ -1935,24 +2735,74 @@ $script:PaintNote = {
   $left = Get-Remaining
   $todayCount = Get-TodayCount
   $done = $todayCount - $left
-  if ($script:ListUnreadable) {
+  $script:BackListRect = $null
+  $script:DayPrevRect = $null
+  $script:DayNextRect = $null
+  if ($script:View -ne 'list' -and -not $script:ListUnreadable) {
+    # A side view says what it is, and the way back sits right where the count
+    # usually is -- at the top, not at the bottom of the note.
+    $viewName = if ($script:View -eq 'sleeping') { 'SLEEPING' } else { 'FINISHED' }
+    $viewN = if ($script:View -eq 'sleeping') { Get-SleepingCount } else { @($script:FiledRows).Count }
+    $backTxt = '<  BACK TO LIST'
+    $backSz = $g.MeasureString($backTxt, $F.Meta)
+    $script:BackListRect = New-Object System.Drawing.Rectangle(($PAD - 4), ($y), ([int]$backSz.Width + 10), 24)
+    $backCol = if ($script:HoverBackList) { $C.Brand } else { $C.Dim }
+    $bBackList = New-Object System.Drawing.SolidBrush($backCol)
+    [void]$g.DrawString($backTxt, $F.Meta, $bBackList, $PAD, ($y + 6))
+    $bBackList.Dispose()
+    $nameTxt = $viewName + '  ' + $viewN
+    $nameW = $g.MeasureString($nameTxt, $F.Meta).Width
+    [void]$g.DrawString($nameTxt, $F.Meta, $bFaint, ($script:WinW - $PAD - $nameW), ($y + 6))
+  } elseif ($script:ListUnreadable) {
     # Never draw a convincing empty list over a file we could not read.
     $bBad = New-Object System.Drawing.SolidBrush($C.Hot)
     [void]$g.DrawString('LIST FILE UNREADABLE', $F.Meta, $bBad, $PAD, ($y + 4))
     [void]$g.DrawString('Nothing was changed. Your file is', $F.Row, $bText, $PAD, ($y + 22))
     [void]$g.DrawString('untouched - open the folder to fix it.', $F.Row, $bText, $PAD, ($y + 40))
     $bBad.Dispose()
-  } elseif ($items.Count -eq 0) {
-    [void]$g.DrawString('NOTHING CHOSEN YET', $F.Meta, $bFaint, $PAD, ($y + 4))
   } else {
-    $countCol = if ($left -eq 0 -and (Get-SleepingCount) -eq 0) { $C.Keep } else { $C.Text }
-    $bCount = New-Object System.Drawing.SolidBrush($countCol)
-    $countTxt = [string]$left
-    [void]$g.DrawString($countTxt, $F.Count, $bCount, $PAD, ($y - 4))
-    $cw = $g.MeasureString($countTxt, $F.Count).Width
-    $tail = if ($left -eq 0 -and (Get-SleepingCount) -eq 0) { 'ALL CLEAR - ' + $done + ' DONE' } else { 'LEFT OF ' + $todayCount + ' - ' + $done + ' DONE' }
-    [void]$g.DrawString($tail, $F.Meta, $bFaint, ($PAD + $cw + 2), ($y + 6))
-    $bCount.Dispose()
+    # The day switcher, right end of the count line:  <  TODAY  >
+    $dayIdx = [Array]::IndexOf($script:DayOrder, $script:Day)
+    $dayName = Get-DayName $script:Day
+    $dayW = [int][Math]::Ceiling($g.MeasureString($dayName, $F.Meta).Width)
+    $script:DayNextRect = New-Object System.Drawing.Rectangle(($script:WinW - $PAD - 20), ($y + 2), 22, 22)
+    $dayX = $script:DayNextRect.X - $dayW - 2
+    $script:DayPrevRect = New-Object System.Drawing.Rectangle(($dayX - 24), ($y + 2), 22, 22)
+    $canPrev = ($dayIdx -gt 0)
+    $canNext = ($dayIdx -lt ($script:DayOrder.Count - 1))
+    $prevCol = if (-not $canPrev) { $C.Border } elseif ($script:HoverDayPrev) { $C.Brand } else { $C.Dim }
+    $nextCol = if (-not $canNext) { $C.Border } elseif ($script:HoverDayNext) { $C.Brand } else { $C.Dim }
+    Draw-Glyph $g 'prev' $script:DayPrevRect $prevCol $C.Bg
+    Draw-Glyph $g 'next' $script:DayNextRect $nextCol $C.Bg
+    # Pink once you are off today, so planning ahead never looks like today.
+    $dayCol = if ($script:Day -eq 'today') { $C.Dim } else { $C.Brand }
+    $bDay = New-Object System.Drawing.SolidBrush($dayCol)
+    [void]$g.DrawString($dayName, $F.Meta, $bDay, [single]$dayX, [single]($y + 6))
+    $bDay.Dispose()
+    $roomRight = $script:DayPrevRect.X - 6
+
+    if ($todayCount -eq 0) {
+      $none = switch ($script:Day) { 'tomorrow' { 'NOTHING FOR TOMORROW YET' } 'future' { 'NOTHING FOR LATER YET' } default { 'NOTHING CHOSEN YET' } }
+      if ($g.MeasureString($none, $F.Meta).Width -gt ($roomRight - $PAD)) { $none = 'NOTHING YET' }
+      [void]$g.DrawString($none, $F.Meta, $bFaint, [single]$PAD, [single]($y + 6))
+    } else {
+      $allClear = ($left -eq 0 -and ($script:Day -ne 'today' -or (Get-SleepingCount) -eq 0))
+      $countCol = if ($allClear) { $C.Keep } else { $C.Text }
+      $bCount = New-Object System.Drawing.SolidBrush($countCol)
+      $countTxt = [string]$left
+      [void]$g.DrawString($countTxt, $F.Count, $bCount, $PAD, ($y - 4))
+      $cw = $g.MeasureString($countTxt, $F.Count).Width
+      $tailX = $PAD + $cw + 2
+      $tails = if ($allClear) { @(('ALL CLEAR - ' + $done + ' DONE'), 'ALL CLEAR', '') }
+        else { @(('LEFT OF ' + $todayCount + ' - ' + $done + ' DONE'), ('LEFT - ' + $done + ' DONE'), 'LEFT', '') }
+      # The longest wording that still clears the day switcher.
+      $tail = ''
+      foreach ($t in $tails) {
+        if (($tailX + $g.MeasureString($t, $F.Meta).Width) -le $roomRight) { $tail = $t; break }
+      }
+      if ($tail) { [void]$g.DrawString($tail, $F.Meta, $bFaint, [single]$tailX, [single]($y + 6)) }
+      $bCount.Dispose()
+    }
   }
 
   # Rows
@@ -1966,11 +2816,14 @@ $script:PaintNote = {
     $item = $r.item
     # The group heading, drawn once above the first task of its section.
     if ($r.header) {
-      $labelText = switch ($r.header) {
-        'tomorrow' { 'TOMORROW' }
-        'future'   { 'LATER' }
-        'sleeping' { 'SLEEPING' }
-        default    { 'TODAY' }
+      if ($r.filed) { $labelText = [string]$r.header }
+      else {
+        $labelText = switch ($r.header) {
+          'tomorrow' { 'TOMORROW' }
+          'future'   { 'LATER' }
+          'sleeping' { 'SLEEPING' }
+          default    { 'TODAY' }
+        }
       }
       $hy = $r.y - $SECTION_H + 6
       if ($r.header -eq 'sleeping') {
@@ -2033,30 +2886,35 @@ $script:PaintNote = {
       Draw-Centered $g 'WAKE' $F.Meta $bWake $wakeRect
       $bWake.Dispose()
     }
-    if ($hover -and -not $editing -and -not $dragging) {
-      # z / + / x share equal boxes and one vertical center. Sleeping rows
-      # drop z and + -- WAKE is already on the row.
+    $under = if (($hover -or $editing) -and -not $dragging) { $C.Row } else { $C.Bg }
+    $isPinned = ([bool]$item.pinned -and [int]$r.depth -eq 0 -and -not $r.filed)
+    # The pin shows only while the row is hovered, pink if pinned (owner,
+    # 2026-12-08: no pink pins sitting on the list). A pinned task still leads
+    # its group, which is how the list shows it.
+    if ($isPinned -and $hover -and -not $editing -and -not $dragging -and -not $asleep) {
+      $pinCol = if ($hover -and $script:HoverPin) { $C.Text } else { $C.Brand }
+      Draw-Glyph $g 'pin' (Get-ActionRect $r 'pin') $pinCol $under
+    }
+    if ($hover -and -not $editing -and -not $dragging -and -not $r.filed) {
+      # pin / sleep / + / x share equal boxes and one vertical centre. Sleeping
+      # rows drop all but x -- WAKE is already on the row.
       if (-not $asleep) {
+        if ([int]$r.depth -eq 0 -and -not $isPinned) {
+          $pinCol = if ($script:HoverPin) { $C.Brand } else { $C.Faint }
+          Draw-Glyph $g 'pin' (Get-ActionRect $r 'pin') $pinCol $under
+        }
         $zCol = if ($script:HoverSleep) { $C.Brand } else { $C.Faint }
-        $bZ = New-Object System.Drawing.SolidBrush($zCol)
-        Draw-Centered $g 'z' $F.Kill $bZ (Get-ActionRect $r 'sleep')
-        $bZ.Dispose()
+        Draw-Glyph $g 'sleep' (Get-ActionRect $r 'sleep') $zCol $under
         if ([int]$r.depth -lt $script:MaxDepth) {
           $plusCol = if ($script:HoverPlus) { $C.Brand } else { $C.Faint }
-          $bPlus = New-Object System.Drawing.SolidBrush($plusCol)
-          Draw-Centered $g '+' $F.Kill $bPlus (Get-ActionRect $r 'plus')
-          $bPlus.Dispose()
+          Draw-Glyph $g 'plus' (Get-ActionRect $r 'plus') $plusCol $under
         }
       } elseif (-not $showWake) {
         $zCol = if ($script:HoverSleep) { $C.Brand } else { $C.Faint }
-        $bZ = New-Object System.Drawing.SolidBrush($zCol)
-        Draw-Centered $g 'z' $F.Kill $bZ (Get-ActionRect $r 'sleep')
-        $bZ.Dispose()
+        Draw-Glyph $g 'sleep' (Get-ActionRect $r 'sleep') $zCol $under
       }
       $killCol = if ($script:HoverKill) { $C.Hot } else { $C.Faint }
-      $bKill = New-Object System.Drawing.SolidBrush($killCol)
-      Draw-Centered $g 'x' $F.Kill $bKill (Get-ActionRect $r 'kill')
-      $bKill.Dispose()
+      Draw-Glyph $g 'kill' (Get-ActionRect $r 'kill') $killCol $under
     }
   }
 
@@ -2122,33 +2980,10 @@ $script:PaintNote = {
   $g.Clip = $oldClip
   $oldClip.Dispose()
 
-  # Sleeping tasks sit off the list. The bar is a control: open them, or
-  # go back to the list. Status-looking copy hid that it was clickable.
+  # Sleeping tasks no longer have a bar down here; they open from the ... menu.
   $script:SleepRect = $null
-  $sleepN = Get-SleepingCount
-  if ($sleepN -gt 0) {
-    $sy = $script:ViewBottom + 2
-    $script:SleepRect = New-Object System.Drawing.Rectangle($PAD, $sy, ($script:WinW - 2 * $PAD), $SLEEP_BAR_H)
-    if ($script:HoverSleepBar) {
-      $barBg = New-Object System.Drawing.SolidBrush($C.Row)
-      $g.FillRectangle($barBg, $script:SleepRect)
-      $barBg.Dispose()
-    }
-    $rule = New-Object System.Drawing.Pen($C.Border)
-    [void]$g.DrawLine($rule, $PAD, $sy, ($script:WinW - $PAD), $sy)
-    $rule.Dispose()
-    $sleepCol = if ($script:HoverSleepBar -or $script:SleepOpen) { $C.Brand } else { $C.Faint }
-    $bSleep = New-Object System.Drawing.SolidBrush($sleepCol)
-    if ($script:SleepOpen) {
-      $sleepTxt = 'BACK TO LIST'
-    } else {
-      $nTxt = if ($sleepN -eq 1) { '1 SLEEPING' } else { ([string]$sleepN) + ' SLEEPING' }
-      $sleepTxt = $nTxt + '  >'
-    }
-    Draw-Centered $g $sleepTxt $F.Meta $bSleep $script:SleepRect
-    $bSleep.Dispose()
-  } else {
-    $script:SleepOpen = $false
+  if ($script:View -eq 'finished' -and @($script:Rows).Count -eq 0) {
+    [void]$g.DrawString('NOTHING CLEARED YET', $F.Meta, $bFaint, $PAD, ($script:ViewTop + 8))
   }
 
   # The scrollbar, drawn only when there is more list than room. Thin, on the
@@ -2292,25 +3127,31 @@ function Set-Scroll([int]$value) {
 
 function Test-InCheck([System.Drawing.Point]$pt, $row) {
   # The tick box, generously padded. Everything else on the row is the words.
-  if ($null -eq $row) { return $false }
+  if ($null -eq $row -or $row.filed) { return $false }
   $left = Get-RowLeft $row
   return ($pt.X -ge ($left - 4) -and $pt.X -lt ($left + $CHECK + 6))
 }
 
 function Test-InKill([System.Drawing.Point]$pt, $row) {
-  if ($null -eq $row) { return $false }
+  if ($null -eq $row -or $row.filed) { return $false }
   return (Get-ActionRect $row 'kill').Contains($pt)
 }
 
 function Test-InPlus([System.Drawing.Point]$pt, $row) {
   # Any row can start a sub-thread, right down to the depth limit.
-  if ($null -eq $row -or [int]$row.depth -ge $script:MaxDepth) { return $false }
+  if ($null -eq $row -or $row.filed -or [int]$row.depth -ge $script:MaxDepth) { return $false }
   if ([bool]$row.item.slept) { return $false }
   return (Get-ActionRect $row 'plus').Contains($pt)
 }
 
+function Test-InPin([System.Drawing.Point]$pt, $row) {
+  # Only a task can be pinned, and not while it is asleep.
+  if ($null -eq $row -or $row.filed -or [int]$row.depth -ne 0 -or [bool]$row.item.slept) { return $false }
+  return (Get-ActionRect $row 'pin').Contains($pt)
+}
+
 function Test-InSleep([System.Drawing.Point]$pt, $row) {
-  if ($null -eq $row) { return $false }
+  if ($null -eq $row -or $row.filed) { return $false }
   if ([bool]$row.item.slept -and [int]$row.depth -eq 0) {
     return (Get-WakeRect $row).Contains($pt)
   }
@@ -2426,11 +3267,17 @@ $popup.add_MouseDown({
       return
     }
   }
+  # The header buttons and the way back are clicks, never a window drag.
+  foreach ($hit in @($script:ClearRect, $script:MenuRect, $script:CloseRect, $script:BackListRect, $script:DayPrevRect, $script:DayNextRect)) {
+    if ($null -ne $hit -and $hit.Contains($pt)) { return }
+  }
   $row = Get-RowAt $pt
   if ($null -ne $row) {
     # Arm a row drag. It only becomes a reorder once the pointer actually moves,
-    # so a plain click still ticks or edits.
-    if (-not (Test-InKill $pt $row) -and -not (Test-InPlus $pt $row) -and -not (Test-InSleep $pt $row) -and $script:EditId -ne $row.id) {
+    # so a plain click still ticks or edits. Finished rows are a record: no drag.
+    # Nor an every-day task shown on Tomorrow: it lives on Today.
+    if ($row.filed -or $row.item.preview) { return }
+    if (-not (Test-InKill $pt $row) -and -not (Test-InPlus $pt $row) -and -not (Test-InSleep $pt $row) -and -not (Test-InPin $pt $row) -and $script:EditId -ne $row.id) {
       $script:RowDragId = $row.id
       $script:RowDragArmed = $false
       $script:RowDragFrom = [System.Windows.Forms.Cursor]::Position
@@ -2499,8 +3346,19 @@ $popup.add_MouseMove({
       if ($script:EditId) { Stop-Edit $true }
     }
     Get-DropTarget $pt
+    # Over a day arrow, the drop means "move it to that day", not a reorder.
+    $dayAt = [Array]::IndexOf($script:DayOrder, $script:Day)
+    $onPrev = ($script:DayPrevRect -and $dayAt -gt 0 -and $script:DayPrevRect.Contains($pt))
+    $onNext = ($script:DayNextRect -and $dayAt -lt ($script:DayOrder.Count - 1) -and $script:DayNextRect.Contains($pt))
+    if ($onPrev -or $onNext) { $script:DropBeforeId = $null; $script:DropAtEnd = $false; $script:DropAfterId = $null }
+    $script:HoverDayPrev = $onPrev
+    $script:HoverDayNext = $onNext
+    if ($onPrev -or $onNext) {
+      $toDay = $script:DayOrder[$dayAt + $(if ($onNext) { 1 } else { -1 })]
+      Set-HoverTip ('Drop to move it to ' + (Get-DayName $toDay).ToLower()) $pt.X $pt.Y
+    } else { Set-HoverTip '' }
     $script:RowDragY = $pt.Y
-    $popup.Cursor = [System.Windows.Forms.Cursors]::SizeNS
+    $popup.Cursor = if ($onPrev -or $onNext) { [System.Windows.Forms.Cursors]::Hand } else { [System.Windows.Forms.Cursors]::SizeNS }
     $popup.Invalidate()
     return
   }
@@ -2508,20 +3366,29 @@ $popup.add_MouseMove({
   $edge = Get-ResizeEdge $pt
   $row = Get-RowAt $pt
   $id = $null
-  if ($null -ne $row) { $id = $row.id }
+  if ($null -ne $row -and -not $row.filed) { $id = $row.id }
   $inCheck = Test-InCheck $pt $row
   $overKill = ($null -ne $row -and (Test-InKill $pt $row))
   $overPlus = (Test-InPlus $pt $row)
   $overSleep = (Test-InSleep $pt $row)
+  $overPin = (Test-InPin $pt $row)
   $overClose = ($script:CloseRect -and $script:CloseRect.Contains($pt))
+  $overMenu = ($script:MenuRect -and $script:MenuRect.Contains($pt))
+  $overClear = ($script:ClearRect -and $script:ClearRect.Contains($pt))
+  $overBackList = ($script:BackListRect -and $script:BackListRect.Contains($pt))
+  $dayAt = [Array]::IndexOf($script:DayOrder, $script:Day)
+  $overDayPrev = ($script:DayPrevRect -and $dayAt -gt 0 -and $script:DayPrevRect.Contains($pt))
+  $overDayNext = ($script:DayNextRect -and $dayAt -lt ($script:DayOrder.Count - 1) -and $script:DayNextRect.Contains($pt))
   $overBack = ($script:BackRect -and $script:BackRect.Contains($pt))
-  $overSleepBar = ($script:SleepRect -and $script:SleepRect.Contains($pt))
-  $overSleepHead = ($script:SleepHeadRect -and $script:SleepHeadRect.Contains($pt))
+  $overSleepBar = $false
+  $overSleepHead = $false
   if ($id -ne $script:HoverId -or $overKill -ne $script:HoverKill -or
       $overClose -ne $script:HoverClose -or $inCheck -ne $script:HoverCheck -or
       $overPlus -ne $script:HoverPlus -or $overBack -ne $script:HoverBack -or
-      $overSleep -ne $script:HoverSleep -or $overSleepBar -ne $script:HoverSleepBar -or
-      $overSleepHead -ne $script:HoverSleepHead) {
+      $overSleep -ne $script:HoverSleep -or $overPin -ne $script:HoverPin -or
+      $overMenu -ne $script:HoverMenu -or $overClear -ne $script:HoverClear -or
+      $overBackList -ne $script:HoverBackList -or
+      $overDayPrev -ne $script:HoverDayPrev -or $overDayNext -ne $script:HoverDayNext) {
     $script:HoverId = $id
     $script:HoverKill = $overKill
     $script:HoverClose = $overClose
@@ -2529,14 +3396,41 @@ $popup.add_MouseMove({
     $script:HoverPlus = $overPlus
     $script:HoverBack = $overBack
     $script:HoverSleep = $overSleep
-    $script:HoverSleepBar = $overSleepBar
-    $script:HoverSleepHead = $overSleepHead
+    $script:HoverPin = $overPin
+    $script:HoverMenu = $overMenu
+    $script:HoverClear = $overClear
+    $script:HoverBackList = $overBackList
+    $script:HoverDayPrev = $overDayPrev
+    $script:HoverDayNext = $overDayNext
+    $script:HoverSleepBar = $false
+    $script:HoverSleepHead = $false
     $popup.Invalidate()
   }
+  # Every small control says what it does on hover ("what's the Z?").
+  $tipText = ''
+  if ($overClear) { $tipText = 'Clear completed tasks' }
+  elseif ($overMenu) { $tipText = 'Clear completed, sleeping, finished, settings' }
+  elseif ($overClose) { $tipText = 'Minimize' }
+  elseif ($overDayPrev -or $overDayNext) {
+    $toDay = $script:DayOrder[$dayAt + $(if ($overDayNext) { 1 } else { -1 })]
+    $tipText = switch ($toDay) {
+      'tomorrow' { 'Tomorrow, ' + ([datetime]::ParseExact((Get-ListDay), 'yyyy-MM-dd', $null)).AddDays(1).ToString('ddd MMM d') }
+      'future'   { 'Later' }
+      default    { 'Today' }
+    }
+  }
+  elseif ($overPin) { $tipText = $(if ([bool]$row.item.pinned) { 'Unpin' } else { 'Pin: every day, at the top' }) }
+  elseif ($inCheck -and $row.item.preview) { $tipText = 'Every day. Tick it on Today.' }
+  elseif ($overSleep) { $tipText = $(if ([bool]$row.item.slept) { 'Wake it: back on the list' } else { 'Sleep: off the list until you wake it' }) }
+  elseif ($overPlus) { $tipText = 'Add a step under this' }
+  elseif ($overKill) { $tipText = 'Delete' }
+  elseif ($overBack) { $tipText = 'Done adding steps' }
+  Set-HoverTip $tipText $pt.X $pt.Y
   # The cursor is the instruction now that the hint line is gone: a hand over the
-  # box, the x, the + and the z, a text caret over the words, arrows on the edges.
+  # controls, a text caret over the words, arrows on the edges.
   $popup.Cursor = if ($edge) { Get-CursorForEdge $edge }
-    elseif ($overClose -or $overKill -or $inCheck -or $overPlus -or $overBack -or $overSleep -or $overSleepBar -or $overSleepHead) { [System.Windows.Forms.Cursors]::Hand }
+    elseif ($overClose -or $overKill -or $inCheck -or $overPlus -or $overBack -or $overSleep -or $overPin -or $overMenu -or $overClear -or $overBackList -or $overDayPrev -or $overDayNext) { [System.Windows.Forms.Cursors]::Hand }
+    elseif ($null -ne $row -and $row.filed) { [System.Windows.Forms.Cursors]::Default }
     elseif ($null -ne $row) { [System.Windows.Forms.Cursors]::IBeam }
     elseif ($script:AddRect -and $script:AddRect.Contains($pt)) { [System.Windows.Forms.Cursors]::IBeam }
     else { [System.Windows.Forms.Cursors]::SizeAll }
@@ -2573,6 +3467,17 @@ $popup.add_MouseUp({
     $script:DropAtEnd = $false
     $script:DropAfterId = $null
     if ($armed) {
+      # Dropped on a day arrow: the task moves to that day.
+      $dayAt = [Array]::IndexOf($script:DayOrder, $script:Day)
+      $toDay = $null
+      if ($script:DayNextRect -and $script:DayNextRect.Contains($pt) -and $dayAt -lt ($script:DayOrder.Count - 1)) { $toDay = $script:DayOrder[$dayAt + 1] }
+      elseif ($script:DayPrevRect -and $script:DayPrevRect.Contains($pt) -and $dayAt -gt 0) { $toDay = $script:DayOrder[$dayAt - 1] }
+      if ($toDay) {
+        Set-Section $dragged $toDay
+        Set-Flash ('Moved to ' + (Get-DayName $toDay).ToLower() + '.')
+        Refresh-Note
+        return
+      }
       if ($before -or $atEnd) { Move-Before $dragged $before }
       else { $popup.Invalidate() }
       return
@@ -2580,44 +3485,63 @@ $popup.add_MouseUp({
   }
 
   $row = Get-RowAt $pt
-  # Right-click a row and you are editing it. No menu in between.
+  # Right-click a row: a small menu to edit it or move it to another day
+  # (owner, 2026-12-08). Clicking the words still edits in place.
   if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
-    if ($null -ne $row) {
+    if ($null -ne $row -and -not $row.filed -and -not $row.item.preview) {
       if ([System.Windows.Forms.Control]::ModifierKeys -band [System.Windows.Forms.Keys]::Shift) {
         # Shift+right-click moves it to the next group: today -> tomorrow ->
         # later -> today.
         $cur = [string]$row.item.section
         $next = switch ($cur) { 'today' { 'tomorrow' } 'tomorrow' { 'future' } default { 'today' } }
         Set-Section $row.id $next
+        Set-Flash ('Moved to ' + (Get-DayName $next).ToLower() + '.')
+        Refresh-Note
       } else {
-        Start-Edit $row.id
+        Show-RowMenu $row $pt
       }
     }
     return
   }
   if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
   if ($script:CloseRect -and $script:CloseRect.Contains($pt)) { Dismiss-Note; return }
+  if ($script:ClearRect -and $script:ClearRect.Contains($pt)) {
+    if ($script:EditId) { Stop-Edit $true }
+    Clear-Completed
+    return
+  }
+  if ($script:MenuRect -and $script:MenuRect.Contains($pt)) {
+    Set-HoverTip ''
+    # A second click on the dots closes the menu. That click's mouse-down has
+    # already closed it, so only open it if it was not up a moment ago.
+    if ($noteMenu.Visible) { $noteMenu.Close(); return }
+    if ($script:MenuClosedAt -and ((Get-Date) - $script:MenuClosedAt).TotalMilliseconds -lt 400) {
+      $script:MenuClosedAt = $null
+      return
+    }
+    Show-NoteMenu
+    return
+  }
+  if ($script:BackListRect -and $script:BackListRect.Contains($pt)) { Set-View 'list'; return }
+  if ($script:DayPrevRect -and $script:DayPrevRect.Contains($pt)) { Step-Day -1; return }
+  if ($script:DayNextRect -and $script:DayNextRect.Contains($pt)) { Step-Day 1; return }
   if ($script:BackRect -and $script:BackRect.Contains($pt)) { Exit-Subtask; return }
-  if ($script:SleepRect -and $script:SleepRect.Contains($pt)) {
-    $script:SleepOpen = -not $script:SleepOpen
-    Refresh-Note
-    return
-  }
-  if ($script:SleepHeadRect -and $script:SleepHeadRect.Contains($pt)) {
-    $script:SleepOpen = $false
-    Refresh-Note
-    return
-  }
   if ($null -eq $row) {
     if ($script:EditId) { Stop-Edit $true }
     return
   }
+  # Finished rows are a record of what got done, not something to edit.
+  if ($row.filed) { return }
   if (Test-InKill $pt $row) { Remove-Priority $row.id; return }
+  if (Test-InPin $pt $row) {
+    if ($script:EditId) { Stop-Edit $true }
+    Set-Pinned $row.id (-not [bool]$row.item.pinned)
+    return
+  }
   if (Test-InSleep $pt $row) {
     if ($script:EditId) { Stop-Edit $true }
     $asleep = [bool]$row.item.slept
     Set-Slept $row.id (-not $asleep)
-    if (-not $asleep) { $script:SleepOpen = $false }
     return
   }
   if (Test-InPlus $pt $row) {
@@ -2628,6 +3552,13 @@ $popup.add_MouseUp({
   # In the box marks it done. Anywhere else on the row edits the words.
   if (Test-InCheck $pt $row) {
     if ($script:EditId) { Stop-Edit $true }
+    # An every-day task on Tomorrow's page is tomorrow's copy: it is ticked on
+    # the day, on Today.
+    if ($row.item.preview) {
+      Set-Flash 'Every day. Tick it on Today.'
+      $popup.Invalidate()
+      return
+    }
     Toggle-Priority $row.id
     return
   }
@@ -2644,6 +3575,13 @@ $popup.add_MouseLeave({
   $script:HoverSleep = $false
   $script:HoverSleepBar = $false
   $script:HoverSleepHead = $false
+  $script:HoverPin = $false
+  $script:HoverMenu = $false
+  $script:HoverClear = $false
+  $script:HoverBackList = $false
+  $script:HoverDayPrev = $false
+  $script:HoverDayNext = $false
+  Set-HoverTip ''
   $popup.Invalidate()
 })
 
@@ -2658,21 +3596,149 @@ $popup.add_MouseWheel($script:OnWheel)
 $addBox.add_MouseWheel($script:OnWheel)
 $editBox.add_MouseWheel($script:OnWheel)
 
-# Clicking anywhere outside the note closes it. That is the whole dismiss model:
-# no hover, no timers, no leave-grace -- the note is up or it is not.
-$popup.add_Deactivate({
-  # Moving or resizing is not leaving.
-  if ($script:Dragging -or $script:Resizing) { return }
-  if (-not (Test-PopupShown)) { return }
-  Write-TrayLog 'dismissed_click_away'
-  Dismiss-Note
-})
+# Clicking elsewhere no longer hides the note: it is a program that stays up and
+# minimizes only from its taskbar button or its x (owner, 2026-12-08).
+$popup.add_Deactivate({ Set-HoverTip '' })
+
+# Hover labels for the small controls.
+$script:Tip = New-Object System.Windows.Forms.ToolTip
+$script:Tip.UseAnimation = $false
+$script:Tip.UseFading = $false
+function Set-HoverTip([string]$text, [int]$x = 0, [int]$y = 0) {
+  if ($text -eq $script:TipText) { return }
+  $script:TipText = $text
+  try {
+    if (-not $text) { $script:Tip.Hide($popup); return }
+    $script:Tip.Show($text, $popup, ($x + 12), ($y + 22), 4000)
+  } catch {}
+}
+
+function Get-ClosedOutFolder {
+  if (-not $script:VaultPath) { return $null }
+  $folder = $script:VaultPath
+  if ($script:VaultSubfolder) { $folder = Join-Path $folder $script:VaultSubfolder }
+  return $folder
+}
+
+function Open-ClosedOut {
+  # Straight into the Obsidian section where every cleared task is logged.
+  $folder = Get-ClosedOutFolder
+  if (-not $folder) { Set-View 'finished'; return }
+  $door = Join-Path $folder ((Split-Path -Leaf $folder) + '.md')
+  $target = if (Test-Path -LiteralPath $door) { $door } else { $folder }
+  try { Start-Process ('obsidian://open?path=' + [uri]::EscapeDataString($target)) }
+  catch { Write-TrayLog ('obsidian_open_fail ' + $_.Exception.Message) }
+}
+
+# The ... menu by the x: the side views, the board, settings, quit.
+$noteMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$noteMenu.ShowImageMargin = $false
+$noteMenu.Font = $F.Row
+$noteMenu.BackColor = $C.Raised
+$noteMenu.ForeColor = $C.Text
+if ('RiahTodo.DarkMenuColors' -as [type]) {
+  try {
+    $noteMenu.Renderer = New-Object System.Windows.Forms.ToolStripProfessionalRenderer(
+      (New-Object RiahTodo.DarkMenuColors))
+  } catch {}
+}
+function Add-NoteMenuItem([string]$text, [scriptblock]$action, [bool]$enabled = $true) {
+  $mi = New-Object System.Windows.Forms.ToolStripMenuItem($text)
+  $mi.ForeColor = $(if ($enabled) { $C.Text } else { $C.Faint })
+  $mi.Enabled = $enabled
+  $mi.Padding = New-Object System.Windows.Forms.Padding(2, 3, 2, 3)
+  $mi.add_Click($action)
+  [void]$noteMenu.Items.Add($mi)
+}
+$script:MenuClosedAt = $null
+$noteMenu.add_Closed({ $script:MenuClosedAt = Get-Date })
+
+function Show-NoteMenu {
+  if ($script:EditId) { Stop-Edit $true }
+  [void](Sync-List $true)
+  $noteMenu.Items.Clear()
+  $doneN = Get-CompletedCount
+  $sleepN = Get-SleepingCount
+  Add-NoteMenuItem $(if ($doneN -gt 0) { 'Clear completed tasks (' + $doneN + ')' } else { 'Clear completed tasks' }) { Clear-Completed } ($doneN -gt 0)
+  [void]$noteMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+  if ($script:View -ne 'list') { Add-NoteMenuItem "Today's list" { Set-View 'list' } }
+  Add-NoteMenuItem ('Sleeping (' + $sleepN + ')') { Set-View 'sleeping' } ($sleepN -gt 0)
+  Add-NoteMenuItem 'Finished tasks' { Set-View 'finished' }
+  if (Get-ClosedOutFolder) { Add-NoteMenuItem 'Closed out, in Obsidian' { Open-ClosedOut } }
+  [void]$noteMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+  Add-NoteMenuItem 'Open the board' { Open-Board }
+  Add-NoteMenuItem 'Settings' { Open-Board '#settings' }
+  [void]$noteMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+  Add-NoteMenuItem 'Quit Riah To-Do' { Quit-Tray }
+  $at = New-Object System.Drawing.Point(($script:MenuRect.Right - 4), ($script:MenuRect.Bottom + 4))
+  # Right edge under the dots, opening down and to the left.
+  $noteMenu.Show($popup, $at, [System.Windows.Forms.ToolStripDropDownDirection]::BelowLeft)
+}
+
+# The right-click menu on a row: Edit, then the days it can move to.
+$rowMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$rowMenu.ShowImageMargin = $false
+$rowMenu.Font = $F.Row
+$rowMenu.BackColor = $C.Raised
+$rowMenu.ForeColor = $C.Text
+if ('RiahTodo.DarkMenuColors' -as [type]) {
+  try {
+    $rowMenu.Renderer = New-Object System.Windows.Forms.ToolStripProfessionalRenderer(
+      (New-Object RiahTodo.DarkMenuColors))
+  } catch {}
+}
+# The row the menu is for. Click handlers run later, so they read it from here.
+$script:RowMenuId = $null
+function Add-RowMenuItem([string]$text, [scriptblock]$action, [bool]$enabled = $true) {
+  $mi = New-Object System.Windows.Forms.ToolStripMenuItem($text)
+  $mi.ForeColor = $(if ($enabled) { $C.Text } else { $C.Faint })
+  $mi.Enabled = $enabled
+  $mi.Padding = New-Object System.Windows.Forms.Padding(2, 3, 2, 3)
+  if ($action) { $mi.add_Click($action) }
+  [void]$rowMenu.Items.Add($mi)
+}
+function Move-RowToDay([string]$section) {
+  $id = $script:RowMenuId
+  if (-not $id) { return }
+  Set-Section $id $section
+  Set-Flash ('Moved to ' + (Get-DayName $section).ToLower() + '.')
+  Refresh-Note
+}
+function Show-RowMenu($row, [System.Drawing.Point]$at) {
+  if ($script:EditId) { Stop-Edit $true }
+  Set-HoverTip ''
+  $script:RowMenuId = [string]$row.id
+  # A step moves with its whole task, so the task decides what is offered.
+  $root = $row.item
+  $guard = 0
+  while ($root.parentId -and $guard -lt 50) {
+    $guard++
+    $up = $null
+    foreach ($p in @($script:List.items)) { if ($p.id -eq $root.parentId) { $up = $p; break } }
+    if ($null -eq $up) { break }
+    $root = $up
+  }
+  $cur = [string]$root.section
+  $rowMenu.Items.Clear()
+  Add-RowMenuItem 'Edit' { if ($script:RowMenuId) { Start-Edit $script:RowMenuId } }
+  [void]$rowMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+  if ($root.pinned) {
+    # Every-day tasks always sit on Today; moving one would not stick.
+    Add-RowMenuItem 'Every-day task: unpin to move it' $null $false
+  } else {
+    if ($cur -ne 'today') { Add-RowMenuItem 'Move to Today' { Move-RowToDay 'today' } }
+    if ($cur -ne 'tomorrow') { Add-RowMenuItem 'Move to Tomorrow' { Move-RowToDay 'tomorrow' } }
+    if ($cur -ne 'future') { Add-RowMenuItem 'Move to Later' { Move-RowToDay 'future' } }
+  }
+  $rowMenu.Show($popup, $at)
+}
 
 # --- tray icon ---
 $notify = New-Object System.Windows.Forms.NotifyIcon
 $notify.Text = [string]::Empty
 $notify.Visible = $false
 
+try { Merge-BubbleCopies } catch { Write-TrayLog ('bubble_check_fail ' + $_.Exception.Message) }
 [void](Sync-List $true)
 try { Update-TrayIcon; Clear-TrayTip } catch { Write-TrayLog ('icon_boot_fail ' + $_.Exception.Message) }
 
@@ -2687,21 +3753,8 @@ $miFinished = $menu.Items.Add("What I've finished")
 $miFinished.add_Click({ Open-Board '#finished' })
 $miSettings = $menu.Items.Add('Settings')
 $miSettings.add_Click({ Open-Board '#settings' })
-$miClear = $menu.Items.Add('File the finished ones now')
-$miClear.add_Click({
-  [void](Sync-List $true)
-  $gone = New-Object System.Collections.ArrayList
-  $keep = New-Object System.Collections.ArrayList
-  foreach ($i in @($script:List.items)) {
-    if ($i.completed) { [void]$gone.Add($i) } else { [void]$keep.Add($i) }
-  }
-  if ($gone.Count -eq 0) { Set-Flash 'Nothing finished yet.'; Refresh-Note; return }
-  if ($keep.Count -eq 0) { $script:AllowEmptyWrite = $true }
-  $script:List.items = @($keep.ToArray())
-  Add-Filed @($gone.ToArray())
-  [void](Write-Store $script:List)
-  Refresh-Note
-})
+$miClear = $menu.Items.Add('Clear completed tasks')
+$miClear.add_Click({ Clear-Completed })
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $miQuit = $menu.Items.Add('Quit')
 $miQuit.add_Click({ Quit-Tray })
@@ -2720,23 +3773,28 @@ $notify.add_MouseUp({
 
 $notify.add_BalloonTipClicked({ Show-Note })
 
-# Belt and braces for click-away. Deactivate is the fast path, but Windows can
-# refuse a background process the foreground window, and a note that never became
-# active would never deactivate -- and so would never close. This notices that.
+# The desktop icon, double-clicked while this is already running, starts a
+# second copy that only rings this bell and leaves. Answer it by coming forward.
 $awayTimer = New-Object System.Windows.Forms.Timer
-$awayTimer.Interval = 200
+$awayTimer.Interval = 250
 $awayTimer.add_Tick({
-  if (-not $script:HasNative) { return }
-  if ($script:Dragging -or $script:Resizing) { return }
-  if (-not (Test-PopupShown)) { return }
-  # Give the window a moment to actually come up before judging it.
-  if (((Get-Date) - $script:ShownAt).TotalMilliseconds -lt 600) { return }
+  if (-not $script:ShowSignal) { return }
   try {
-    $fg = [RiahTodo.Native]::GetForegroundWindow()
-    if ($fg -eq $popup.Handle) { return }
-    Write-TrayLog 'dismissed_lost_foreground'
-    Dismiss-Note
+    if ($script:ShowSignal.WaitOne(0)) {
+      Write-TrayLog 'show_signal'
+      Show-Note
+    }
   } catch {}
+})
+
+# Closing the window from its taskbar button (or Alt+F4) quits the program, like
+# any other. The x on the note only minimizes it.
+$popup.add_FormClosed({
+  param($s, $e)
+  if (-not $script:Quitting) {
+    Write-TrayLog 'closed_by_user'
+    Quit-Tray
+  }
 })
 
 # Riah Code and the board write the same file. Poll so the note follows them
@@ -2748,9 +3806,13 @@ $fileTimer.add_Tick({
   if ($script:EditId) { return }
 
   # A newer copy of this script on disk is an update. Take it while the note is
-  # closed and no gesture is in flight -- never mid-drag, never mid-shot.
-  if ($script:ScriptStamp -and -not $script:ShotPath -and -not (Test-PopupShown) `
-      -and -not $script:RowDragId -and -not $script:Dragging -and -not $script:Resizing) {
+  # minimized and no gesture is in flight -- never mid-drag, never mid-shot.
+  # Never while words sit half-typed in the add box: a restart would drop them.
+  $typed = ''
+  # The hint is drawn faint; anything else in the box was typed.
+  try { if ($addBox.ForeColor -ne $C.Faint) { $typed = [string]$addBox.Text.Trim() } } catch {}
+  if ($script:ScriptStamp -and -not $script:ShotPath -and ((Test-NoteMinimized) -or -not (Test-PopupShown)) `
+      -and -not $typed -and -not $script:RowDragId -and -not $script:Dragging -and -not $script:Resizing) {
     $stamp = $null
     try { $stamp = (Get-Item $PSCommandPath).LastWriteTimeUtc.Ticks } catch {}
     if ($stamp -and $stamp -ne $script:ScriptStamp) {
@@ -2761,9 +3823,12 @@ $fileTimer.add_Tick({
     } elseif ($script:PendingStamp) { $script:PendingStamp = $null }
   }
 
-  $today = Get-Date -Format 'yyyy-MM-dd'
+  $today = Get-ListDay
   $rolled = ($script:List.date -ne $today)
-  if ((Sync-List $rolled) -or $rolled) { Refresh-Note }
+  if ((Sync-List $rolled) -or $rolled) {
+    # 5 am: yesterday's "tomorrow" is today now, so show today.
+    if ($rolled -and $script:Day -ne 'today') { Set-Day 'today' } else { Refresh-Note }
+  }
   elseif ($script:Flash -and (Get-Date) -ge $script:FlashUntil) {
     $script:Flash = ''
     if (Test-PopupShown) { $popup.Invalidate() }
@@ -2771,7 +3836,9 @@ $fileTimer.add_Tick({
 })
 
 Clear-TrayTip
-$notify.Visible = $true
+# No icon by the clock any more: Riah To-Do lives on the taskbar as a program
+# (owner, 2026-12-08). The NotifyIcon stays built but hidden.
+$notify.Visible = $false
 # Log what the FILE holds next to what we ended up with. When the note showed
 # three of twelve there was no line anywhere that said so, and working out which
 # stage lost them took a copy of the file and three separate experiments.
@@ -2787,12 +3854,12 @@ Write-TrayLog ('notify_visible items=' + @($script:List.items).Count + ' onDisk=
 $fileTimer.Start()
 $awayTimer.Start()
 
-try {
-  $notify.BalloonTipTitle = 'Riah To-Do'
-  $notify.BalloonTipText = "Click the icon for today's list. Click a row to tick it off."
-  $notify.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info
-  $notify.ShowBalloonTip(4000)
-} catch { Write-TrayLog ('balloon_fail ' + $_.Exception.Message) }
+if (-not $script:ShotPath) {
+  # Up on screen as soon as it starts, like any program. After an update restart
+  # that happened while minimized, it comes back minimized.
+  if ($env:RIAH_TODO_START_MIN -eq '1') { Show-NoteMinimized } else { Show-Note }
+  $env:RIAH_TODO_START_MIN = ''
+}
 
 function Test-ShotHasContent($bmp) {
   # A real note has a pink wordmark, ink text and a rule. One colour across the
@@ -2848,8 +3915,14 @@ if ($script:ShotPath) {
             foreach ($i in @($script:List.items)) { if ($i.label -eq 'Deeper still') { $deeper = $i; break } }
             if ($deeper) { Add-Priority 'Deepest of all' $deeper.id }
           }
-          # Ticking the task must tick the whole thread, at every level.
+          # Ticking the task ticks that row only; its steps stay open.
           Toggle-Priority $host2.id
+          # Pin it, so the pin is drawn and written.
+          Set-Pinned $host2.id $true
+          # Plan something for tomorrow from tomorrow's page, then come back.
+          Set-Day 'tomorrow'
+          Add-Priority 'Plan for tomorrow'
+          Set-Day 'today'
           # Park something for later so the groups are exercised and drawn.
           Add-Priority 'Riah Money'
           $later = $null
@@ -2859,8 +3932,8 @@ if ($script:ShotPath) {
           # hiding the later group from the screenshot.
           Set-Slept $later.id $true
           Set-Slept $later.id $false
-          # Sleep it again so the SLEEPING bar is in the shot. Drawing that bar
-          # used to throw, and WinForms replaced the whole note with a red X.
+          # Sleep it again: it leaves the list for the Sleeping view (the ...
+          # menu), and the list must still draw without it.
           Set-Slept $later.id $true
           # Drag it to the very top, thread and all.
           $top = @(Get-TopLevel)[0]
@@ -2932,6 +4005,32 @@ if ($script:ShotPath) {
 
         [System.Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 250
+      }
+      if ($env:RIAH_TODO_TRAY_DAY) { Set-Day $env:RIAH_TODO_TRAY_DAY }
+      if ($env:RIAH_TODO_TRAY_ROWMENU -eq '1') {
+        # The right-click menu: what it offers, and that picking a day moves the
+        # task. Same call the mouse makes, then the same click on the item.
+        $gm = $null
+        try { $gm = $popup.CreateGraphics(); [void](Measure-Rows $gm) } catch {} finally { if ($gm) { $gm.Dispose() } }
+        $target = $null
+        foreach ($r in $script:Rows) {
+          if (-not $r.filed -and -not $r.item.preview -and -not $r.item.pinned -and -not $r.item.parentId) { $target = $r; break }
+        }
+        if ($target) {
+          Show-RowMenu $target (New-Object System.Drawing.Point(40, ($target.y + 4)))
+          [System.Windows.Forms.Application]::DoEvents()
+          $names = @($rowMenu.Items | Where-Object { $_ -is [System.Windows.Forms.ToolStripMenuItem] } | ForEach-Object { $_.Text })
+          Write-Host ('ROWMENU id=' + $target.id + ' items=' + ($names -join '|'))
+          foreach ($mi in @($rowMenu.Items)) { if ($mi.Text -eq 'Move to Tomorrow') { $mi.PerformClick(); break } }
+          $rowMenu.Close()
+          [System.Windows.Forms.Application]::DoEvents()
+        } else { Write-Host 'ROWMENU none' }
+      }
+      if ($env:RIAH_TODO_TRAY_CLEAR -eq '1') {
+        # The same call "Clear completed tasks" in the ... menu makes.
+        Clear-Completed
+        Write-Host ('CLEARED ' + $script:LastCleared)
+        [System.Windows.Forms.Application]::DoEvents()
       }
       # Poster mode: the note at a multiple of its size, for the README and the
       # page. Never saves geometry -- the real note shares this settings file and

@@ -1,16 +1,16 @@
 # Riah To-Do
-> Today's list as a note by the Windows clock — one JSON file, no server, no accounts. Part of Riah Studio.
-> Last updated: 2026-08-16
+> Today's list as a small note on the Windows taskbar — one JSON file on your PC, no accounts, no cloud. Part of Riah Studio.
+> Last updated: 2026-12-08
 > Repo: https://github.com/RiahStudio/riah-todo
 
 ## What this is
-- Windows tray to-do list that sits by the clock.
+- A small Windows to-do note with its own taskbar button, and pages for Today, Tomorrow and Later.
 - One local JSON file; no server, no accounts, no telemetry.
 - Keyboard-first, always visible.
 
 ## Quick facts
 - Developer: Riah Studio (Riah Harris)
-- Platform: Windows (tray app)
+- Platform: Windows (taskbar note); a matching page on Mac
 - Data: one local JSON file (user owns it)
 
 ## For agents

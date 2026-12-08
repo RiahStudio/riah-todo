@@ -96,3 +96,31 @@ test("a section has to be one we know about", () => {
   assert.throws(() => ops.setSection(item.id, "whenever"), /Not a section/);
   assert.deepEqual(SECTIONS, ["today", "tomorrow", "future"]);
 });
+
+test("at the turn of the day, tomorrow's plan becomes today's and later stays later", () => {
+  const file = scratch();
+  writeFileSync(file, JSON.stringify({
+    date: "2000-01-01",
+    items: [
+      { id: "a", label: "Was today", section: "today" },
+      { id: "b", label: "Planned for tomorrow", section: "tomorrow" },
+      { id: "c", label: "Someday", section: "future" },
+    ],
+  }));
+  const rolled = readPriorities({ sweep: false });
+  assert.equal(rolled.date, localDateKey());
+  assert.deepEqual(rolled.items.map((i) => `${i.section}:${i.label}`), [
+    "today:Was today",
+    "today:Planned for tomorrow",
+    "future:Someday",
+  ]);
+});
+
+test("on the same day, tomorrow stays tomorrow", () => {
+  const file = scratch();
+  writeFileSync(file, JSON.stringify({
+    date: localDateKey(),
+    items: [{ id: "b", label: "Planned for tomorrow", section: "tomorrow" }],
+  }));
+  assert.equal(readPriorities({ sweep: false }).items[0].section, "tomorrow");
+});

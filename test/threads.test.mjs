@@ -8,6 +8,7 @@ import {
   appendVaultTrail,
   childrenOf,
   descendantsOf,
+  listDayKey,
   localDateKey,
   MAX_DEPTH,
   ops,
@@ -128,7 +129,7 @@ test("a subtask whose task vanished is promoted, not dropped", () => {
   assert.equal(list.items[0].parentId, null);
 });
 
-test("ticking a task ticks its thread, and the last subtask finishes the task", () => {
+test("ticking a task ticks that row only, and the last subtask finishes the task", () => {
   scratch();
   const parent = ops.add("Ship the launch").items[0];
   ops.add("Write the email", { parentId: parent.id });
@@ -136,17 +137,53 @@ test("ticking a task ticks its thread, and the last subtask finishes the task", 
   const emailId = both.items.find((item) => item.label === "Write the email").id;
   const pricingId = both.items.find((item) => item.label === "Check the pricing").id;
 
-  const allDone = ops.toggle(parent.id);
-  assert.ok(allDone.items.every((item) => item.completed), "ticking the task ticks the thread");
+  // Captain, 2026-12-08: "clicking a parent shouldn't automatically click the children".
+  const parentOnly = ops.toggle(parent.id);
+  assert.equal(parentOnly.items.find((item) => item.id === parent.id).completed, true);
+  assert.equal(parentOnly.items.filter((item) => item.parentId === parent.id).some((item) => item.completed), false,
+    "ticking the task leaves its steps open");
 
-  const oneOpen = ops.toggle(emailId);
-  assert.equal(oneOpen.items.find((item) => item.id === parent.id).completed, false,
-    "reopening a subtask reopens the task — it is not done while a step is open");
+  const reopenedByHand = ops.toggle(parent.id);
+  assert.equal(reopenedByHand.items.find((item) => item.id === parent.id).completed, false);
 
-  const backToDone = ops.toggle(emailId);
-  assert.equal(backToDone.items.find((item) => item.id === parent.id).completed, true,
+  ops.toggle(emailId);
+  const lastStep = ops.toggle(pricingId);
+  assert.equal(lastStep.items.find((item) => item.id === parent.id).completed, true,
     "ticking the last open subtask finishes the task");
-  assert.ok(backToDone.items.find((item) => item.id === pricingId).completed);
+
+  const oneOpen = ops.toggle(pricingId);
+  assert.equal(oneOpen.items.find((item) => item.id === parent.id).completed, false,
+    "un-ticking that step takes back the finish it caused");
+  assert.equal(oneOpen.items.find((item) => item.id === emailId).completed, true,
+    "and leaves the other step alone");
+});
+
+test("un-ticking a step never takes back a tick given to the task by hand", () => {
+  scratch();
+  const parent = ops.add("Ship the launch").items[0];
+  const step = ops.add("Write the email", { parentId: parent.id }).items[1];
+  ops.toggle(step.id); // finishes the task too
+  ops.toggle(step.id); // takes that back
+  ops.toggle(parent.id); // he ticks the task himself
+  ops.toggle(step.id);
+  const reopened = ops.toggle(step.id);
+  assert.equal(reopened.items.find((item) => item.id === parent.id).completed, true,
+    "his own tick on the task stays");
+});
+
+test("a pinned task leads its group, and a step cannot be pinned", () => {
+  scratch();
+  ops.add("First");
+  const second = ops.add("Second").items[1];
+  const pinned = ops.setPinned(second.id, true);
+  assert.deepEqual(pinned.items.map((item) => item.label), ["Second", "First"]);
+  assert.equal(pinned.items[0].pinned, true);
+  const ticked = ops.toggle(second.id);
+  assert.equal(ticked.items[0].pinned, true, "ticking a pinned task does not unpin it");
+  const step = ops.add("A step", { parentId: second.id }).items.find((item) => item.label === "A step");
+  assert.throws(() => ops.setPinned(step.id, true), /Only a task/);
+  const unpinned = ops.setPinned(second.id, false);
+  assert.equal(unpinned.items.find((item) => item.id === second.id).pinned, false);
 });
 
 test("removing a task takes its subtasks with it", () => {
@@ -291,7 +328,7 @@ test("a vault that is not set, or has moved, costs nothing", () => {
   assert.equal(appendVaultTrail(done, { vaultPath: "\u0000not a path", vaultSubfolder: "" }), null);
 });
 
-test("ticking a deep task ticks everything beneath it", () => {
+test("ticking a deep task leaves everything beneath it open", () => {
   scratch();
   const top = ops.add("Ship the launch").items[0];
   const mid = ops.add("Write the email", { parentId: top.id }).items[1];
@@ -301,21 +338,24 @@ test("ticking a deep task ticks everything beneath it", () => {
   assert.equal(deepIds.length, 2);
 
   const afterMid = ops.toggle(mid.id);
+  assert.equal(afterMid.items.find((item) => item.id === mid.id).completed, true);
   assert.ok(
-    afterMid.items.filter((item) => deepIds.includes(item.id)).every((item) => item.completed),
-    "the whole sub-thread went with it",
+    afterMid.items.filter((item) => deepIds.includes(item.id)).every((item) => !item.completed),
+    "its own steps stay open",
   );
   assert.equal(afterMid.items.find((item) => item.id === top.id).completed, true,
-    "and the task above it is finished, since that was its only branch");
+    "the task above it is finished, since that was its only branch");
 });
 
-test("reopening something deep reopens every task above it", () => {
+test("finishing the last deep step finishes each task above it, and un-ticking takes that back", () => {
   scratch();
   const top = ops.add("Ship the launch").items[0];
   const mid = ops.add("Write the email", { parentId: top.id }).items[1];
   const deep = ops.add("Draft the subject", { parentId: mid.id }).items[2];
 
-  ops.toggle(top.id);
+  const done = ops.toggle(deep.id);
+  assert.equal(done.items.find((item) => item.id === mid.id).completed, true);
+  assert.equal(done.items.find((item) => item.id === top.id).completed, true);
   const reopened = ops.toggle(deep.id);
   assert.equal(reopened.items.find((item) => item.id === deep.id).completed, false);
   assert.equal(reopened.items.find((item) => item.id === mid.id).completed, false,
@@ -403,4 +443,92 @@ test("reordering a step carries its own sub-thread with it", () => {
   assert.deepEqual(list.items.map((i) => i.label),
     ["Ship the launch", "Step B", "Step A", "Under A"],
     "B moved above A, and A kept its own child underneath it");
+});
+
+test("clearing completed never files open work, however deep, and never strands a step", () => {
+  scratch();
+  const launch = ops.add("Launch").items[0];
+  const socials = ops.add("Socials", { parentId: launch.id }).items.find((i) => i.label === "Socials");
+  const tiktok = ops.add("Post TikTok", { parentId: socials.id }).items.find((i) => i.label === "Post TikTok");
+  ops.add("Done elsewhere");
+  const doneElsewhere = readPriorities({ sweep: false }).items.find((i) => i.label === "Done elsewhere");
+  ops.toggle(launch.id);
+  ops.toggle(socials.id);
+  ops.toggle(doneElsewhere.id);
+  const after = ops.clearCompleted();
+  const labels = after.items.map((i) => i.label);
+  assert.deepEqual(labels, ["Launch", "Socials", "Post TikTok"], "the thread with open work stays whole");
+  assert.equal(after.items.find((i) => i.id === tiktok.id).parentId, socials.id, "the open step keeps its place");
+  assert.equal(after.items.find((i) => i.id === tiktok.id).completed, false);
+});
+
+test("clearing completed keeps a pinned task but unticks it, files the tick, and clears its finished steps", () => {
+  const file = scratch();
+  const daily = ops.add("Daily check-in").items[0];
+  const step = ops.add("Inbox zero", { parentId: daily.id }).items.find((i) => i.label === "Inbox zero");
+  ops.add("One-off");
+  const oneOff = readPriorities({ sweep: false }).items.find((i) => i.label === "One-off");
+  ops.setPinned(daily.id, true);
+  ops.toggle(step.id); // its only step done, so the pinned task finishes too
+  ops.toggle(oneOff.id);
+  assert.equal(readPriorities({ sweep: false }).items.find((i) => i.id === daily.id).completed, true);
+  const after = ops.clearCompleted();
+  assert.deepEqual(after.items.map((i) => i.label), ["Daily check-in"], "the pinned task stays; the rest clears");
+  const kept = after.items[0];
+  assert.equal(kept.pinned, true, "still pinned");
+  assert.equal(kept.completed, false, "unticked, ready for next time");
+  const filed = JSON.parse(readFileSync(path.join(path.dirname(file), "today-filed.json"), "utf8"));
+  assert.deepEqual(filed.map((i) => i.label).sort(), ["Daily check-in", "Inbox zero", "One-off"],
+    "its tick is saved with everything else that was cleared");
+  const again = ops.clearCompleted();
+  assert.deepEqual(again.items.map((i) => i.label), ["Daily check-in"], "a second clear leaves it too");
+  const filedAgain = JSON.parse(readFileSync(path.join(path.dirname(file), "today-filed.json"), "utf8"));
+  assert.equal(filedAgain.length, 3, "an unticked pinned task files nothing");
+});
+
+test("his day ends at 5 am: 4:59 is still yesterday, 5:00 is the new day", () => {
+  assert.equal(listDayKey(new Date(2026, 11, 9, 4, 59)), "2026-12-08");
+  assert.equal(listDayKey(new Date(2026, 11, 9, 5, 0)), "2026-12-09");
+  assert.equal(listDayKey(new Date(2026, 11, 8, 23, 30)), "2026-12-08");
+});
+
+test("a new day unticks every-day (pinned) tasks and files the tick under yesterday", () => {
+  const file = scratch();
+  const settingsFile = path.join(path.dirname(file), "settings.json");
+  const vault = mkdtempSync(path.join(os.tmpdir(), "riah-todo-vault-"));
+  writeSettings({ fileAfterMinutes: null, vaultPath: vault, vaultSubfolder: "" }, { file: settingsFile });
+  const stamp = "2020-03-02T10:00:00.000Z";
+  writeFileSync(file, JSON.stringify({
+    date: "2020-03-02",
+    items: [
+      { id: "p", label: "Pick my top goals", completed: true, completedAt: stamp, pinned: true, section: "today" },
+      { id: "o", label: "One-off done", completed: true, completedAt: stamp, section: "today" },
+      { id: "t", label: "Planned for tomorrow", completed: false, section: "tomorrow" },
+    ],
+  }));
+  const list = readPriorities({ settings: readSettings({ file: settingsFile }) });
+  const byLabel = Object.fromEntries(list.items.map((i) => [i.label, i]));
+  assert.equal(byLabel["Pick my top goals"].completed, false, "the every-day task starts the day fresh");
+  assert.equal(byLabel["Pick my top goals"].pinned, true);
+  assert.equal(byLabel["One-off done"].completed, true, "an ordinary tick waits for a clear");
+  assert.equal(byLabel["Planned for tomorrow"].section, "today", "tomorrow became today");
+  const filed = JSON.parse(readFileSync(path.join(path.dirname(file), "today-filed.json"), "utf8"));
+  assert.deepEqual(filed.map((i) => i.label), ["Pick my top goals"]);
+  const note = readFileSync(path.join(vault, "2020-03-02.md"), "utf8");
+  assert.match(note, /Pick my top goals/, "filed under the day it was ticked");
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(saved.date > "2020-03-02", true, "the file now carries the new day");
+  assert.equal(saved.items.find((i) => i.id === "p").completed, false);
+  // Reading again does not file it twice.
+  readPriorities({ settings: readSettings({ file: settingsFile }) });
+  assert.equal(JSON.parse(readFileSync(path.join(path.dirname(file), "today-filed.json"), "utf8")).length, 1);
+});
+
+test("pinning a task planned for tomorrow makes it an every-day task on Today", () => {
+  scratch();
+  const later = ops.add("Stretch", { section: "tomorrow" }).items.find((i) => i.label === "Stretch");
+  assert.equal(later.section, "tomorrow");
+  const pinned = ops.setPinned(later.id, true).items.find((i) => i.id === later.id);
+  assert.equal(pinned.section, "today");
+  assert.equal(pinned.pinned, true);
 });

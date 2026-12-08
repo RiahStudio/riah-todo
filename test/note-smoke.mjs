@@ -13,7 +13,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const trayScript = path.join(here, "..", "tray", "riah-todo-tray.ps1");
+// RIAH_TODO_TRAY_SCRIPT lets a new copy be proven before it replaces the live one.
+const trayScript = process.env.RIAH_TODO_TRAY_SCRIPT || path.join(here, "..", "tray", "riah-todo-tray.ps1");
 const dir = mkdtempSync(path.join(os.tmpdir(), "riah-todo-note-"));
 const file = path.join(dir, "today.json");
 const shot = path.join(dir, "note.png");
@@ -95,16 +96,20 @@ const labels = list.items.map((item) => item.label);
 if (!labels.includes("Added by the note")) {
   fail(`the note's add never reached the file: ${JSON.stringify(labels)}`);
 }
-if (labels.length !== 9) fail(`expected 9 items after the exercise, got ${JSON.stringify(labels)}`);
+if (labels.length !== 10) fail(`expected 10 items after the exercise, got ${JSON.stringify(labels)}`);
+
+// Day arrows: a task added on tomorrow's page belongs to tomorrow.
+const planned = list.items.find((item) => item.label === "Plan for tomorrow");
+if (planned?.section !== "tomorrow") fail(`adding on tomorrow's page did not plan it for tomorrow: ${JSON.stringify(planned)}`);
 
 // Sections: something parked for later must come back in its own group, last.
 const parked = list.items.find((item) => item.label === "Riah Money");
 if (parked?.section !== "future") fail(`parking a task for later did not stick: ${JSON.stringify(parked)}`);
-if (!parked?.slept) fail("sleeping a parked task never reached the file — the SLEEPING bar was not in the shot.");
+if (!parked?.slept) fail("sleeping a parked task never reached the file.");
 if (list.items.at(-1)?.label !== "Riah Money") {
   fail(`later work should sort after today's: ${JSON.stringify(labels)}`);
 }
-if (!list.items.filter((item) => item.label !== "Riah Money").every((item) => item.section === "today")) {
+if (!list.items.filter((item) => !["Riah Money", "Plan for tomorrow"].includes(item.label)).every((item) => item.section === "today")) {
   fail("everything else should still be for today.");
 }
 
@@ -149,28 +154,70 @@ if (deeper?.depth !== 2 || deepest?.depth !== 3) {
   fail(`depth was not recorded correctly: ${JSON.stringify({ deeper: deeper?.depth, deepest: deepest?.depth })}`);
 }
 
-const thread = [host, ...steps, deeper, deepest];
-if (!thread.every((item) => item?.completed)) {
-  fail("ticking the task did not tick every level of its thread.");
+// A tick is for the row clicked: ticking the task leaves its steps open
+// (owner, 2026-12-08: "clicking a parent shouldn't automatically click the children").
+if (!host?.completed) fail("ticking the task did not tick it.");
+if ([...steps, deeper, deepest].some((item) => item?.completed)) {
+  fail("ticking the task ticked its steps too.");
 }
+if (host?.pinned !== true) fail("pinning the task never reached the file.");
 
-// --- auto-filing, with a vault trail ---
-// Second pass: turn the window down to nothing and point it at a vault. On the
-// next start the note should file everything ticked and leave a dated markdown
-// trail behind — the point of the feature.
+// --- clearing completed tasks, with a vault trail ---
+// Ticked things stay on the list until he clears them. Finish the whole thread
+// by hand, set "never auto-file" and point at a vault.
+const finishedThread = readPriorities({ sweep: false });
+const threadIds = new Set([host.id, ...steps.map((s) => s.id), deeper.id, deepest.id]);
+for (const item of finishedThread.items) {
+  if (threadIds.has(item.id) && !item.completed) {
+    item.completed = true;
+    item.completedAt = new Date().toISOString();
+  }
+}
+// Stamp the file as yesterday's: at the turn of the day, tomorrow's plan is today's.
+// His day ends at 5 am, so "yesterday" is a day before the list's day, not the
+// calendar's: at 2 am the list's day is still the calendar's yesterday.
+const yesterday = new Date(Date.now() - (5 + 24) * 3_600_000);
+finishedThread.date = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, "0")}-${String(yesterday.getDate()).padStart(2, "0")}`;
+writeFileSync(file, JSON.stringify(finishedThread, null, 2));
 writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
-  fileAfterMinutes: 0,
+  fileAfterMinutes: "never",
   vaultPath: vault,
   vaultSubfolder: "done",
 }, null, 2));
 
+// Second pass: "never" means a restart files nothing.
 const second = runTray({ RIAH_TODO_TRAY_SHOT: path.join(dir, "note-2.png") });
-if (!second.includes("TRAY_NOTE_OK")) fail(`the note failed on the filing pass: ${second || "(no output)"}`);
+if (!second.includes("TRAY_NOTE_OK")) fail(`the note failed on the keep pass: ${second || "(no output)"}`);
+const afterRestart = readPriorities({ sweep: false });
+if (!afterRestart.items.some((item) => item.label === "Step one" && item.completed)) {
+  fail("with auto-filing off, a restart still cleared ticked tasks.");
+}
+// The day turned over, so the every-day (pinned) task starts it unticked, and
+// yesterday's tick of it is filed under yesterday (owner, 2026-12-08).
+const everyDay = afterRestart.items.find((item) => item.label === "Added by the note");
+if (!everyDay?.pinned || everyDay?.completed) {
+  fail(`a new day did not untick the pinned task: ${JSON.stringify(everyDay)}`);
+}
+const yesterdayNote = path.join(vault, "done", `${finishedThread.date}.md`);
+if (!existsSync(yesterdayNote) || !readFileSync(yesterdayNote, "utf8").includes("Added by the note")) {
+  fail(`yesterday's tick of the pinned task was not filed under yesterday (${yesterdayNote})`);
+}
+
+// Third pass: the refresh button's own call clears everything ticked.
+const third = runTray({ RIAH_TODO_TRAY_SHOT: path.join(dir, "note-3.png"), RIAH_TODO_TRAY_CLEAR: "1" });
+if (!third.includes("TRAY_NOTE_OK")) fail(`the note failed on the clear pass: ${third || "(no output)"}`);
+if (!/CLEARED [1-9]/.test(third)) fail(`"Clear completed tasks" cleared nothing: ${third}`);
 
 const afterFiling = readPriorities({ sweep: false });
 const leftBehind = afterFiling.items.filter((item) => item.completed);
 if (leftBehind.length > 0) {
-  fail(`"file straight away" left ticked items on the list: ${JSON.stringify(leftBehind.map((i) => i.label))}`);
+  fail(`"Clear completed tasks" left ticked items on the list: ${JSON.stringify(leftBehind.map((i) => i.label))}`);
+}
+if (!afterFiling.items.find((item) => item.label === "Added by the note")?.pinned) {
+  fail("clearing took the pinned task off the list.");
+}
+if (afterFiling.items.find((item) => item.label === "Plan for tomorrow")?.section !== "today") {
+  fail("the note did not roll yesterday's plan for tomorrow into today.");
 }
 if (!afterFiling.items.some((item) => item.label.startsWith("Call the accountant"))) {
   fail("filing took an item that was never ticked.");
@@ -178,12 +225,14 @@ if (!afterFiling.items.some((item) => item.label.startsWith("Call the accountant
 
 const trailDir = path.join(vault, "done");
 if (!existsSync(trailDir)) fail(`no vault trail folder at ${trailDir}`);
-const notes = readdirSync(trailDir).filter((name) => name.endsWith(".md"));
-if (notes.length !== 1) fail(`expected one dated note in the vault, got ${JSON.stringify(notes)}`);
-const trail = readFileSync(path.join(trailDir, notes[0]), "utf8");
+// Two dated notes: yesterday's (the pinned task's tick, filed when the day
+// turned) and today's (the clear).
+const notes = readdirSync(trailDir).filter((name) => name.endsWith(".md")).sort();
+if (notes.length !== 2) fail(`expected yesterday's and today's notes in the vault, got ${JSON.stringify(notes)}`);
+const trail = readFileSync(path.join(trailDir, notes[1]), "utf8");
 if (!/^# Done - \d{4}-\d\d-\d\d/m.test(trail)) fail(`the vault note has no dated heading:\n${trail}`);
-if (!trail.includes("Added by the note")) fail(`the vault note is missing a filed task:\n${trail}`);
-if (!/^ {2}- \[x\] .*Step one$/m.test(trail)) {
+if (!trail.includes("Gumroad Shovels")) fail(`the vault note is missing a filed task:\n${trail}`);
+if (!/^ {2}- \[x\] .*Deeper still$/m.test(trail)) {
   fail(`subtasks are not indented under their task in the vault note:\n${trail}`);
 }
 
@@ -192,7 +241,59 @@ if (!filed.some((item) => item.label === "Step one" && item.parentId)) {
   fail("the JSON archive lost which task a filed step belonged to.");
 }
 
+// --- open work deep in a thread keeps the whole thread on the list ---
+// Ticking a task no longer ticks its steps, so "task ticked, a step two levels
+// down still open" is ordinary. Clearing must leave that thread alone.
+const stamp = new Date().toISOString();
+writeFileSync(file, JSON.stringify({
+  date: new Date().toISOString().slice(0, 10),
+  items: [
+    { id: "L", label: "Launch", completed: true, completedAt: stamp },
+    { id: "S", label: "Socials", completed: true, completedAt: stamp, parentId: "L" },
+    { id: "T", label: "Post TikTok", completed: false, completedAt: null, parentId: "S" },
+    { id: "D", label: "Done elsewhere", completed: true, completedAt: stamp },
+    // Pinned and ticked: clearing must leave it (owner, 2026-12-08).
+    { id: "P", label: "Pinned daily", completed: true, completedAt: stamp, pinned: true },
+  ],
+}, null, 2));
+const fourth = runTray({ RIAH_TODO_TRAY_SHOT: path.join(dir, "note-4.png"), RIAH_TODO_TRAY_CLEAR: "1" });
+if (!/CLEARED 1(?![0-9])/.test(fourth)) fail(`clearing should have taken only "Done elsewhere": ${fourth}`);
+const deepKept = readPriorities({ sweep: false }).items.map((item) => item.label).sort();
+if (JSON.stringify(deepKept) !== JSON.stringify(["Launch", "Pinned daily", "Post TikTok", "Socials"])) {
+  fail(`clearing filed open work or a pinned task: ${JSON.stringify(deepKept)}`);
+}
+const pinKept = readPriorities({ sweep: false }).items.find((item) => item.label === "Pinned daily");
+// Clearing keeps a pinned task, unticked for next time (owner, 2026-12-08).
+if (!pinKept?.pinned || pinKept?.completed) fail(`clearing should keep the pinned task, unticked: ${JSON.stringify(pinKept)}`);
+
+// --- an every-day (pinned) task shows on Tomorrow's page too ---
+const beforeTomorrow = readFileSync(file, "utf8");
+const fifth = runTray({ RIAH_TODO_TRAY_SHOT: path.join(dir, "note-5.png"), RIAH_TODO_TRAY_DAY: "tomorrow" });
+if (!/rows=1\b/.test(fifth)) fail(`Tomorrow should show just the pinned task: ${fifth}`);
+if (readFileSync(file, "utf8") !== beforeTomorrow) fail("looking at Tomorrow changed the list file.");
+
+// --- right-click a task: Edit, and the days it can move to ---
+// (owner, 2026-12-08: "I should be able to right-click on an item and change its day.")
+writeFileSync(file, JSON.stringify({
+  date: new Date().toISOString().slice(0, 10),
+  items: [
+    { id: "R1", label: "Move me", completed: false, completedAt: null, section: "today" },
+    { id: "R2", label: "My step", completed: false, completedAt: null, parentId: "R1", section: "today" },
+    { id: "R3", label: "Stay put", completed: false, completedAt: null, section: "today" },
+  ],
+}, null, 2));
+const sixth = runTray({ RIAH_TODO_TRAY_SHOT: path.join(dir, "note-6.png"), RIAH_TODO_TRAY_ROWMENU: "1" });
+const menuLine = sixth.split(/\r?\n/).find((line) => line.startsWith("ROWMENU "));
+if (menuLine !== "ROWMENU id=R1 items=Edit|Move to Tomorrow|Move to Later") {
+  fail(`the right-click menu should offer Edit, Tomorrow and Later for a Today task: ${menuLine || sixth}`);
+}
+const moved = readPriorities({ sweep: false }).items;
+const sectionOf = (id) => moved.find((item) => item.id === id)?.section;
+if (sectionOf("R1") !== "tomorrow" || sectionOf("R2") !== "tomorrow" || sectionOf("R3") !== "today") {
+  fail(`Move to Tomorrow should move the task with its step and nothing else: ${JSON.stringify(moved)}`);
+}
+
 console.log(
   `TRAY_NOTE_SMOKE_OK add=true tick=true stamp=true read_back=true `
-  + `subtasks=true thread_tick=true drag_reorder=true auto_file=true vault_trail=true shot=${shot}`,
+  + `subtasks=true own_tick=true pin=true day_arrows=true day_roll=true drag_reorder=true keep_ticked=true clear=true deep_open_kept=true pinned_unticked=true every_day=true day_ends_5am=true vault_trail=true row_menu=true shot=${shot}`,
 );

@@ -7,7 +7,9 @@
 // Register it with any MCP client, from this folder:
 //   node bin/todo-mcp-server.mjs
 
-import { MAX_ITEMS, ops, readPriorities, storePath } from "../lib/store.mjs";
+import {
+  MAX_ITEMS, ops, readPriorities, SECTION_LABELS, SECTIONS, storePath,
+} from "../lib/store.mjs";
 
 // Only the MCP server needs dependencies. The list, the note and the board have
 // none, so a missing install is worth an answer rather than a stack trace.
@@ -34,13 +36,23 @@ function toolResult(priorities) {
     lines.push(`Today's Priorities (${priorities.date}) is empty.`);
   } else {
     lines.push(`Today's Priorities (${priorities.date}):`);
-    for (const item of awake) {
-      lines.push(`- [${item.completed ? "x" : " "}] ${item.label}`);
+    // Grouped by section, so an agent can see what is today's and what is
+    // parked for Tomorrow or Later before it replaces anything. Steps are
+    // indented under their task; a pinned task says so.
+    for (const section of SECTIONS) {
+      const here = awake.filter((item) => (item.section ?? "today") === section);
+      if (here.length === 0) continue;
+      lines.push("", `${SECTION_LABELS[section]}:`);
+      for (const item of here) {
+        const indent = "  ".repeat(item.depth ?? 0);
+        const pin = item.pinned ? " (pinned, every day)" : "";
+        lines.push(`${indent}- [${item.completed ? "x" : " "}] ${item.label}${pin}`);
+      }
     }
     if (sleeping.length > 0) {
       lines.push("", `Sleeping (${sleeping.filter((item) => !item.parentId).length}):`);
       for (const item of sleeping.filter((item) => !item.parentId)) {
-        lines.push(`- ${item.label}`);
+        lines.push(`- ${item.label} (${SECTION_LABELS[item.section] ?? SECTION_LABELS.today})`);
       }
     }
   }
@@ -86,8 +98,9 @@ server.registerTool(
   {
     title: "Replace today's priorities",
     description:
-      "Replace the whole list. Use when the user says to change, set, or make today’s list. "
-      + "Items already on the list keep whether they were ticked off.",
+      "Replace the Today tasks. Use when the user says to change, set, or make today’s list. "
+      + "Only Today's awake, unpinned tasks are replaced; Tomorrow, Later, sleeping and pinned tasks are kept as they are. "
+      + "A label that matches an existing task keeps that task (its tick, pin and steps) and brings it to Today.",
     inputSchema: { labels: z.array(z.string().min(1).max(120)).max(MAX_ITEMS) },
     annotations: { destructiveHint: true, idempotentHint: true },
   },

@@ -186,3 +186,57 @@ test("setCompleted works by label so an agent can tick things off by name", () =
   assert.equal(reopened.items[0].completedAt, null);
   assert.throws(() => ops.setCompleted("Nothing like this", true), /not found/);
 });
+
+test("replacing today's list leaves Tomorrow, Later, sleeping and pinned work alone", () => {
+  scratch();
+  const keep = ops.add("Keep me").items[0];
+  ops.add("Keep me step", { parentId: keep.id });
+  ops.toggle(keep.id);
+  const gone = ops.add("Drop me").items.find((i) => i.label === "Drop me");
+  ops.add("Drop me step", { parentId: gone.id });
+  const tomorrow = ops.add("Planned for tomorrow", { section: "tomorrow" }).items
+    .find((i) => i.label === "Planned for tomorrow");
+  const later = ops.add("Someday", { section: "future" }).items.find((i) => i.label === "Someday");
+  const asleep = ops.add("Napping").items.find((i) => i.label === "Napping");
+  ops.setSlept(asleep.id, true);
+  const daily = ops.add("Every day").items.find((i) => i.label === "Every day");
+  ops.setPinned(daily.id, true);
+
+  const replaced = ops.replace(["Keep me", "Brand new"]);
+  const by = (label) => replaced.items.find((i) => i.label === label);
+
+  assert.equal(by("Drop me"), undefined, "today's unnamed task is replaced");
+  assert.equal(by("Drop me step"), undefined, "and its steps go with it");
+  assert.equal(by("Planned for tomorrow").id, tomorrow.id);
+  assert.equal(by("Planned for tomorrow").section, "tomorrow", "tomorrow is not deleted or moved");
+  assert.equal(by("Someday").id, later.id);
+  assert.equal(by("Someday").section, "future");
+  assert.equal(by("Napping").slept, true, "sleeping work stays asleep");
+  assert.equal(by("Every day").pinned, true, "pinned work stays pinned");
+  assert.equal(by("Every day").id, daily.id);
+
+  assert.equal(by("Keep me").id, keep.id, "a named task keeps its id");
+  assert.equal(by("Keep me").completed, true, "and its tick");
+  assert.equal(by("Keep me step").parentId, keep.id, "and its steps");
+  assert.equal(by("Brand new").section, "today");
+  assert.equal(by("Brand new").pinned, false);
+});
+
+test("naming a parked task in today's list brings it to today with its pin and steps", () => {
+  scratch();
+  const parked = ops.add("From tomorrow", { section: "tomorrow" }).items[0];
+  ops.add("Its step", { parentId: parked.id });
+  const daily = ops.add("Every day").items.find((i) => i.label === "Every day");
+  ops.setPinned(daily.id, true);
+  ops.toggle(daily.id);
+
+  const replaced = ops.replace(["From tomorrow", "Every day"]);
+  const moved = replaced.items.find((i) => i.label === "From tomorrow");
+  assert.equal(moved.id, parked.id);
+  assert.equal(moved.section, "today");
+  assert.equal(replaced.items.find((i) => i.label === "Its step").parentId, parked.id);
+  const pin = replaced.items.find((i) => i.label === "Every day");
+  assert.equal(pin.pinned, true);
+  assert.equal(pin.completed, true);
+  assert.equal(replaced.items.filter((i) => i.label === "Every day").length, 1, "never duplicated");
+});

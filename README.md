@@ -5,12 +5,12 @@
 
 <p align="center">
   <img src="docs/screenshots/note-dark.png" width="49%" alt="Riah To-Do — the note open on a Windows desktop above the clock" />
-  <img src="docs/screenshots/note-scrolling.png" width="49%" alt="Riah To-Do — a smaller note by the clock" />
+  <img src="docs/screenshots/note-scrolling.png" width="49%" alt="Riah To-Do — a smaller note" />
 </p>
 
 **The to-do list you'll actually open.**
 
-On Windows it sits by the clock. On a Mac it is a page that looks the same. Write today's list, click away.
+On Windows it's a small note on your taskbar. On a Mac it is a page that looks the same. Write today's list, get on with it.
 
 We all want to be organized. We've all downloaded twenty different to-do apps to prove it. And most of us never opened one of them twice. Not because we stopped caring, but because opening it was a chore.
 
@@ -26,7 +26,7 @@ This one lives where you already look. Checked-off tasks clear themselves, and l
 2. Extract it somewhere you'll keep it — `Documents\Riah To-Do` is fine.
 3. Double-click **`Start Riah To-Do.bat`**.
 
-An icon appears by the clock. Click it. (Windows 11 may hide new icons in the chevron — drag it onto the taskbar once.)
+The note opens and gets its own taskbar button. Right-click that button → **Pin to taskbar** to keep it there.
 
 To stop later: **`Stop Riah To-Do.bat`**. For every morning: put a shortcut to `Start Riah To-Do.bat` in `shell:startup`.
 
@@ -46,32 +46,33 @@ The board opens in your browser. Same list, same type.
 
 No accounts with us. No sync. No telemetry.
 
-## System tray (Windows)
+## The note (Windows)
 
-Click the tray icon to open the note. **Hover does nothing** — click-to-open on purpose. Click away (or Esc / the `x`) and it closes.
+It's a regular program on the taskbar. Click its taskbar button (or the `x`) to tuck it away; click the button again to bring it back. Starting it a second time just brings the open one forward. Quit is in the `⋯` menu, or close it from the taskbar.
 
 - Drag the note to move it; drag an edge or corner to resize
 - Drag the top or bottom edge to lock a height — then the list scrolls inside
-- Right-click the tray icon for the list, the board, what you've finished, settings, file the finished ones, quit
-
-The icon is the status: one bar per item, green once ticked, and a single green check when the list is clear.
+- Top right: `⋯` holds Clear completed tasks, Sleeping, Finished tasks, the board, Settings and Quit
+- Every small control says what it does when you hover it
 
 ## Using it
 
 | You do | It does |
 | --- | --- |
-| Click the tray icon | The note opens |
+| Click `‹` `›` by the count (or Alt + ← →) | Switches between Today, Tomorrow and Later. What you add goes on the page you're looking at |
 | Click the box | Ticks it off — or un-ticks it |
 | Click the words | Edits them in place. Enter saves, Esc cancels |
-| Right-click a row | Same — straight into editing |
-| Shift + right-click a task | Moves it Today → Tomorrow → Later → Today |
+| Right-click a row | A small menu: Edit, or move it to Today, Tomorrow or Later (its steps go with it) |
 | Drag a row | Reorders among its siblings |
+| Drag a task onto `‹` or `›` | Moves it to that day |
+| Hover a task, click the pin | Makes it an every-day task: it sits at the top of Today, shows on Tomorrow too, and starts each day unticked. The pin only shows while you hover |
 | Hover a row, click `+` | Starts a subtask (up to six levels) |
-| Hover a row, click `z` | Sleeps it — off the list, not done. Click `N SLEEPING` to see them; **WAKE** puts one back; **BACK TO LIST** returns |
+| Hover a row, click the moon | Sleeps it — off the list, not done. `⋯` → **Sleeping** to see and wake them |
 | Type at the bottom, Enter | Adds an item |
 | Hover a row, click the `x` | Removes it |
+| `⋯` → **Clear completed tasks** | Clears everything ticked into Finished tasks (and your Obsidian vault, if set). A ticked pinned task stays on the list, unticked for next time |
 
-Ticking a task ticks its whole thread. Unfinished work carries over tomorrow. Checked-off tasks leave the list after two hours by default (adjustable) and can also land in an Obsidian vault — right-click the tray → **Settings**.
+Ticking a task ticks just that task; ticking its last open step finishes it too. Unfinished work carries over. Your day ends at 5 am, not midnight: then Tomorrow becomes Today, and every-day (pinned) tasks untick, with yesterday's tick saved to Finished tasks. Ticked tasks leave the list after two hours by default, or only when you clear them if you set that in **Settings** (`⋯` → Settings), where you can also point it at an Obsidian vault.
 
 ## The board
 
