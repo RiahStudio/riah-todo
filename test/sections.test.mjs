@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { localDateKey, ops, readPriorities, SECTIONS } from "../lib/store.mjs";
+import { listDayKey, ops, readPriorities, SECTIONS } from "../lib/store.mjs";
 
 function scratch() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "riah-todo-sections-"));
@@ -60,7 +60,7 @@ test("a subtask cannot sit in a different section from its task", () => {
   const file = scratch();
   // A hand-edited file that tries to split a thread.
   writeFileSync(file, JSON.stringify({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [
       { id: "p", label: "Riah Money", completed: false, parentId: null, section: "future" },
       { id: "c", label: "Work out pricing", completed: false, parentId: "p", section: "today" },
@@ -73,7 +73,7 @@ test("a subtask cannot sit in a different section from its task", () => {
 test("an unknown or missing section falls back to today rather than vanishing", () => {
   const file = scratch();
   writeFileSync(file, JSON.stringify({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [
       { id: "a", label: "No section at all", completed: false, parentId: null },
       { id: "b", label: "Nonsense section", completed: false, parentId: null, section: "someday" },
@@ -108,7 +108,7 @@ test("at the turn of the day, tomorrow's plan becomes today's and later stays la
     ],
   }));
   const rolled = readPriorities({ sweep: false });
-  assert.equal(rolled.date, localDateKey());
+  assert.equal(rolled.date, listDayKey());
   assert.deepEqual(rolled.items.map((i) => `${i.section}:${i.label}`), [
     "today:Was today",
     "today:Planned for tomorrow",
@@ -119,7 +119,7 @@ test("at the turn of the day, tomorrow's plan becomes today's and later stays la
 test("on the same day, tomorrow stays tomorrow", () => {
   const file = scratch();
   writeFileSync(file, JSON.stringify({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [{ id: "b", label: "Planned for tomorrow", section: "tomorrow" }],
   }));
   assert.equal(readPriorities({ sweep: false }).items[0].section, "tomorrow");

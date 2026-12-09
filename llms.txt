@@ -1,6 +1,6 @@
 # Riah To-Do
 > Today's list as a small note on the Windows taskbar — one JSON file on your PC, no accounts, no cloud. Part of Riah Studio.
-> Last updated: 2026-12-08
+> Last updated: 2026-12-10
 > Repo: https://github.com/RiahStudio/riah-todo
 
 ## What this is

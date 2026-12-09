@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { localDateKey, ops, readPriorities } from "../lib/store.mjs";
+import { listDayKey, ops, readPriorities } from "../lib/store.mjs";
 
 function scratch() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "riah-todo-sleep-"));
@@ -52,7 +52,7 @@ test("sleeping a step sleeps its whole task — a thread is never split", () => 
 test("a subtask cannot stay awake under a sleeping task", () => {
   const file = scratch();
   writeFileSync(file, JSON.stringify({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [
       { id: "p", label: "Riah Usage", completed: false, parentId: null, slept: true },
       { id: "c", label: "Make video for Insta story", completed: false, parentId: "p", slept: false },
@@ -65,7 +65,7 @@ test("a subtask cannot stay awake under a sleeping task", () => {
 test("missing or false slept stays on the note", () => {
   const file = scratch();
   writeFileSync(file, JSON.stringify({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [
       { id: "a", label: "No sleep field", completed: false, parentId: null },
       { id: "b", label: "Awake on purpose", completed: false, parentId: null, slept: false },

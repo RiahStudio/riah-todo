@@ -67,7 +67,7 @@ function failed(error) {
 }
 
 const server = new McpServer(
-  { name: "riah-todo", version: "1.0.2" },
+  { name: "riah-todo", version: "1.0.3" },
   {
     instructions:
       "Use these tools whenever the user asks to see or change today’s priorities, focus list, or to-do list. "

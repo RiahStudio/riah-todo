@@ -1717,9 +1717,11 @@ $script:FiledRows = @()
 $script:HoverPin = $false
 $script:HoverClear = $false
 $script:HoverMenu = $false
+$script:HoverMin = $false
 $script:HoverBackList = $false
 $script:ClearRect = $null
 $script:MenuRect = $null
+$script:MinRect = $null
 $script:BackListRect = $null
 $script:TipText = ''
 $script:LastCleared = 0
@@ -1809,6 +1811,10 @@ function Draw-Glyph($g, [string]$kind, $rect, [System.Drawing.Color]$ink, [Syste
       'kill' {
         $g.DrawLine($pen, [single]($cx - 4), [single]($cy - 4), [single]($cx + 4), [single]($cy + 4))
         $g.DrawLine($pen, [single]($cx - 4), [single]($cy + 4), [single]($cx + 4), [single]($cy - 4))
+      }
+      'min' {
+        # The minimize dash: as wide as the x beside it, on the same centre line.
+        $g.DrawLine($pen, [single]($cx - 4.5), $cy, [single]($cx + 4.5), $cy)
       }
       'dots' {
         foreach ($dx in @(-6, 0, 6)) {
@@ -2712,15 +2718,20 @@ $script:PaintNote = {
   [void]$g.DrawString('To-Do', $F.Product, $bText,
     ($PAD + $riahSize.Width - 4), ($y + $riahSize.Height - $prodSize.Height - 1))
 
-  # Top right: the ... menu and x (minimize). Same box size, same centre line,
-  # drawn as shapes so they match. "Clear completed tasks" lives only in the
-  # ... menu, not as a button of its own (owner, 2026-12-08).
+  # Top right: the ... menu, a minimize dash, and x (also minimize). Same box
+  # size, same centre line, drawn as shapes so they match. The dash is there so
+  # minimizing looks like it does on any window (owner, 2026-12-10: "needs a
+  # minimize button"). "Clear completed tasks" lives only in the ... menu, not
+  # as a button of its own (owner, 2026-12-08).
   $btnY = $y + [int](($headH - 22) / 2) - 1
   $script:CloseRect = New-Object System.Drawing.Rectangle(($script:WinW - $PAD - 20), $btnY, 22, 22)
-  $script:MenuRect = New-Object System.Drawing.Rectangle(($script:CloseRect.X - 26), $btnY, 22, 22)
+  $script:MinRect = New-Object System.Drawing.Rectangle(($script:CloseRect.X - 26), $btnY, 22, 22)
+  $script:MenuRect = New-Object System.Drawing.Rectangle(($script:MinRect.X - 26), $btnY, 22, 22)
   $script:ClearRect = $null
   $menuCol = if ($script:HoverMenu) { $C.Brand } else { $C.Dim }
   Draw-Glyph $g 'dots' $script:MenuRect $menuCol $C.Bg
+  $minCol = if ($script:HoverMin) { $C.Brand } else { $C.Dim }
+  Draw-Glyph $g 'min' $script:MinRect $minCol $C.Bg
   $closeCol = if ($script:HoverClose) { $C.Hot } else { $C.Dim }
   Draw-Glyph $g 'kill' $script:CloseRect $closeCol $C.Bg
 
@@ -3268,7 +3279,7 @@ $popup.add_MouseDown({
     }
   }
   # The header buttons and the way back are clicks, never a window drag.
-  foreach ($hit in @($script:ClearRect, $script:MenuRect, $script:CloseRect, $script:BackListRect, $script:DayPrevRect, $script:DayNextRect)) {
+  foreach ($hit in @($script:ClearRect, $script:MenuRect, $script:MinRect, $script:CloseRect, $script:BackListRect, $script:DayPrevRect, $script:DayNextRect)) {
     if ($null -ne $hit -and $hit.Contains($pt)) { return }
   }
   $row = Get-RowAt $pt
@@ -3374,6 +3385,7 @@ $popup.add_MouseMove({
   $overPin = (Test-InPin $pt $row)
   $overClose = ($script:CloseRect -and $script:CloseRect.Contains($pt))
   $overMenu = ($script:MenuRect -and $script:MenuRect.Contains($pt))
+  $overMin = ($script:MinRect -and $script:MinRect.Contains($pt))
   $overClear = ($script:ClearRect -and $script:ClearRect.Contains($pt))
   $overBackList = ($script:BackListRect -and $script:BackListRect.Contains($pt))
   $dayAt = [Array]::IndexOf($script:DayOrder, $script:Day)
@@ -3386,7 +3398,7 @@ $popup.add_MouseMove({
       $overClose -ne $script:HoverClose -or $inCheck -ne $script:HoverCheck -or
       $overPlus -ne $script:HoverPlus -or $overBack -ne $script:HoverBack -or
       $overSleep -ne $script:HoverSleep -or $overPin -ne $script:HoverPin -or
-      $overMenu -ne $script:HoverMenu -or $overClear -ne $script:HoverClear -or
+      $overMenu -ne $script:HoverMenu -or $overMin -ne $script:HoverMin -or $overClear -ne $script:HoverClear -or
       $overBackList -ne $script:HoverBackList -or
       $overDayPrev -ne $script:HoverDayPrev -or $overDayNext -ne $script:HoverDayNext) {
     $script:HoverId = $id
@@ -3398,6 +3410,7 @@ $popup.add_MouseMove({
     $script:HoverSleep = $overSleep
     $script:HoverPin = $overPin
     $script:HoverMenu = $overMenu
+    $script:HoverMin = $overMin
     $script:HoverClear = $overClear
     $script:HoverBackList = $overBackList
     $script:HoverDayPrev = $overDayPrev
@@ -3410,7 +3423,8 @@ $popup.add_MouseMove({
   $tipText = ''
   if ($overClear) { $tipText = 'Clear completed tasks' }
   elseif ($overMenu) { $tipText = 'Clear completed, sleeping, finished, settings' }
-  elseif ($overClose) { $tipText = 'Minimize' }
+  elseif ($overMin) { $tipText = 'Minimize' }
+  elseif ($overClose) { $tipText = 'Minimize (Quit is in the ... menu)' }
   elseif ($overDayPrev -or $overDayNext) {
     $toDay = $script:DayOrder[$dayAt + $(if ($overDayNext) { 1 } else { -1 })]
     $tipText = switch ($toDay) {
@@ -3429,7 +3443,7 @@ $popup.add_MouseMove({
   # The cursor is the instruction now that the hint line is gone: a hand over the
   # controls, a text caret over the words, arrows on the edges.
   $popup.Cursor = if ($edge) { Get-CursorForEdge $edge }
-    elseif ($overClose -or $overKill -or $inCheck -or $overPlus -or $overBack -or $overSleep -or $overPin -or $overMenu -or $overClear -or $overBackList -or $overDayPrev -or $overDayNext) { [System.Windows.Forms.Cursors]::Hand }
+    elseif ($overClose -or $overMin -or $overKill -or $inCheck -or $overPlus -or $overBack -or $overSleep -or $overPin -or $overMenu -or $overClear -or $overBackList -or $overDayPrev -or $overDayNext) { [System.Windows.Forms.Cursors]::Hand }
     elseif ($null -ne $row -and $row.filed) { [System.Windows.Forms.Cursors]::Default }
     elseif ($null -ne $row) { [System.Windows.Forms.Cursors]::IBeam }
     elseif ($script:AddRect -and $script:AddRect.Contains($pt)) { [System.Windows.Forms.Cursors]::IBeam }
@@ -3504,6 +3518,7 @@ $popup.add_MouseUp({
     return
   }
   if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+  if ($script:MinRect -and $script:MinRect.Contains($pt)) { Dismiss-Note; return }
   if ($script:CloseRect -and $script:CloseRect.Contains($pt)) { Dismiss-Note; return }
   if ($script:ClearRect -and $script:ClearRect.Contains($pt)) {
     if ($script:EditId) { Stop-Edit $true }
@@ -3570,6 +3585,7 @@ $popup.add_MouseLeave({
   $script:HoverId = $null
   $script:HoverKill = $false
   $script:HoverClose = $false
+  $script:HoverMin = $false
   $script:HoverCheck = $false
   $script:HoverPlus = $false
   $script:HoverSleep = $false
@@ -4025,6 +4041,32 @@ if ($script:ShotPath) {
           $rowMenu.Close()
           [System.Windows.Forms.Application]::DoEvents()
         } else { Write-Host 'ROWMENU none' }
+      }
+      if ($env:RIAH_TODO_TRAY_MINBTN -eq '1') {
+        # The minimize dash: hover says what it does, a click minimizes. The
+        # same mouse handlers a real pointer goes through, then back up for the shot.
+        $popup.Refresh()
+        [System.Windows.Forms.Application]::DoEvents()
+        $minTip = ''
+        $minState = 'no_button'
+        if ($script:MinRect) {
+          $mx = $script:MinRect.X + [int]($script:MinRect.Width / 2)
+          $my = $script:MinRect.Y + [int]($script:MinRect.Height / 2)
+          $flags = [System.Reflection.BindingFlags]'Instance,NonPublic'
+          $mArgs = [System.Windows.Forms.MouseEventArgs]::new([System.Windows.Forms.MouseButtons]::None, 0, $mx, $my, 0)
+          [void]$popup.GetType().GetMethod('OnMouseMove', $flags).Invoke($popup, [object[]]@($mArgs.psobject.BaseObject))
+          $minTip = [string]$script:TipText
+          $cArgs = [System.Windows.Forms.MouseEventArgs]::new([System.Windows.Forms.MouseButtons]::Left, 1, $mx, $my, 0)
+          [void]$popup.GetType().GetMethod('OnMouseUp', $flags).Invoke($popup, [object[]]@($cArgs.psobject.BaseObject))
+          [System.Windows.Forms.Application]::DoEvents()
+          $minState = [string]$popup.WindowState
+          $menuLeftOfMin = ($script:MenuRect.Right -le $script:MinRect.X)
+          $minLeftOfClose = ($script:MinRect.Right -le $script:CloseRect.X)
+          Write-Host ('MINBTN state=' + $minState + ' tip=' + $minTip + ' order=' + ($menuLeftOfMin -and $minLeftOfClose))
+          Show-Note
+          [System.Windows.Forms.Application]::DoEvents()
+          Start-Sleep -Milliseconds 250
+        } else { Write-Host 'MINBTN none' }
       }
       if ($env:RIAH_TODO_TRAY_CLEAR -eq '1') {
         # The same call "Clear completed tasks" in the ... menu makes.

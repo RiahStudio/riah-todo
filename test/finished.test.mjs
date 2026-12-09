@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { localDateKey, readFiled } from "../lib/store.mjs";
+import { listDayKey, readFiled } from "../lib/store.mjs";
 
 function scratch() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "riah-todo-finished-"));
@@ -81,5 +81,5 @@ test("today's filing shows up under today", () => {
   const archive = scratch();
   const now = new Date().toISOString();
   writeFileSync(archive, JSON.stringify([{ id: "n", label: "Just done", completedAt: now }]));
-  assert.equal(readFiled({ file: archive }).days[0].day, localDateKey());
+  assert.equal(readFiled({ file: archive }).days[0].day, listDayKey());
 });

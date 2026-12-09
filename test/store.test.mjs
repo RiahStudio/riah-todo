@@ -6,7 +6,7 @@ import test from "node:test";
 import {
   appendVaultTrail,
   childrenOf,
-  localDateKey,
+  listDayKey,
   ops,
   readPriorities,
   readPrioritiesForDisplay,
@@ -27,7 +27,7 @@ function scratch() {
 test("an empty machine starts with an empty list dated today", () => {
   scratch();
   const list = readPriorities();
-  assert.equal(list.date, localDateKey());
+  assert.equal(list.date, listDayKey());
   assert.deepEqual(list.items, []);
 });
 
@@ -89,7 +89,7 @@ test("yesterday's unfinished work carries over and gets today's date", () => {
     items: [{ id: "a", label: "Still not done", completed: false }],
   }));
   const list = readPriorities();
-  assert.equal(list.date, localDateKey());
+  assert.equal(list.date, listDayKey());
   assert.equal(list.items[0].label, "Still not done");
 });
 
@@ -112,7 +112,7 @@ test("a ticked item is swept two hours later, not before", () => {
 test("a swept item is filed rather than lost", () => {
   const file = scratch();
   writePriorities({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [{ id: "old", label: "Finished ages ago", completed: true, completedAt: "2020-01-01T00:00:00.000Z" }],
   });
   const list = readPriorities();
@@ -165,7 +165,7 @@ test("a torn file is refused, not silently emptied and overwritten", () => {
   assert.ok(shown.error.includes(file), "the message must name the file");
 
   // Once the file is sane again, everything works.
-  writeFileSync(file, JSON.stringify({ date: localDateKey(), items: [] }));
+  writeFileSync(file, JSON.stringify({ date: listDayKey(), items: [] }));
   assert.equal(ops.add("Back in business").items.length, 1);
 });
 

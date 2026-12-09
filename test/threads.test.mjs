@@ -9,7 +9,6 @@ import {
   childrenOf,
   descendantsOf,
   listDayKey,
-  localDateKey,
   MAX_DEPTH,
   ops,
   readPriorities,
@@ -91,7 +90,7 @@ test("a task cannot be moved inside its own thread", () => {
 test("a loop written into the file is broken, not obeyed", () => {
   const file = scratch();
   writeFileSync(file, JSON.stringify({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [
       { id: "a", label: "A", completed: false, parentId: "b" },
       { id: "b", label: "B", completed: false, parentId: "a" },
@@ -121,7 +120,7 @@ test("moving a whole thread under another respects the depth limit", () => {
 test("a subtask whose task vanished is promoted, not dropped", () => {
   const file = scratch();
   writeFileSync(file, JSON.stringify({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [{ id: "orphan", label: "Left behind", completed: false, parentId: "nobody" }],
   }));
   const list = readPriorities();
@@ -137,7 +136,7 @@ test("ticking a task ticks that row only, and the last subtask finishes the task
   const emailId = both.items.find((item) => item.label === "Write the email").id;
   const pricingId = both.items.find((item) => item.label === "Check the pricing").id;
 
-  // Captain, 2026-12-08: "clicking a parent shouldn't automatically click the children".
+  // owner, 2026-12-08: "clicking a parent shouldn't automatically click the children".
   const parentOnly = ops.toggle(parent.id);
   assert.equal(parentOnly.items.find((item) => item.id === parent.id).completed, true);
   assert.equal(parentOnly.items.filter((item) => item.parentId === parent.id).some((item) => item.completed), false,
@@ -227,7 +226,7 @@ test("the filing window is configurable, and never means never", () => {
   const settingsFile = path.join(path.dirname(file), "settings.json");
   const old = new Date(Date.now() - 30 * 60 * 1000).toISOString();
   const seed = () => writePriorities({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [{ id: "a", label: "Ticked half an hour ago", completed: true, completedAt: old }],
   });
 
@@ -248,7 +247,7 @@ test("filing zero minutes files a tick immediately", () => {
   const file = scratch();
   writeSettings({ fileAfterMinutes: 0 }, { file: path.join(path.dirname(file), "settings.json") });
   writePriorities({
-    date: localDateKey(),
+    date: listDayKey(),
     items: [{ id: "a", label: "Just ticked", completed: true, completedAt: new Date().toISOString() }],
   });
   assert.equal(readPriorities().items.length, 0);
@@ -257,7 +256,7 @@ test("filing zero minutes files a tick immediately", () => {
 test("a task is not filed while one of its subtasks is still open", () => {
   const longAgo = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
   const list = {
-    date: localDateKey(),
+    date: listDayKey(),
     items: [
       { id: "p", label: "Ship the launch", completed: true, completedAt: longAgo, parentId: null },
       { id: "c", label: "Still to do", completed: false, completedAt: null, parentId: "p" },
@@ -270,7 +269,7 @@ test("a task is not filed while one of its subtasks is still open", () => {
 test("filing a task files its subtasks with it", () => {
   const longAgo = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
   const list = {
-    date: localDateKey(),
+    date: listDayKey(),
     items: [
       { id: "p", label: "Ship the launch", completed: true, completedAt: longAgo, parentId: null },
       { id: "c", label: "Write the email", completed: true, completedAt: longAgo, parentId: "p" },
@@ -376,7 +375,7 @@ test("removing a task takes the whole thread beneath it", () => {
 test("a deep task is not filed while anything under it is still open", () => {
   const longAgo = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
   const list = {
-    date: localDateKey(),
+    date: listDayKey(),
     items: [
       { id: "a", label: "Top", completed: true, completedAt: longAgo, parentId: null },
       { id: "b", label: "Middle", completed: true, completedAt: longAgo, parentId: "a" },
@@ -391,7 +390,7 @@ test("a deep task is not filed while anything under it is still open", () => {
 test("filing a finished thread files all of it, at any depth", () => {
   const longAgo = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
   const list = {
-    date: localDateKey(),
+    date: listDayKey(),
     items: [
       { id: "a", label: "Top", completed: true, completedAt: longAgo, parentId: null },
       { id: "b", label: "Middle", completed: true, completedAt: longAgo, parentId: "a" },
