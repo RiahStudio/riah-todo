@@ -1,11 +1,11 @@
 # Riah To-Do
 
-**Riah To-Do** is a free to-do list that lives where you already look. On Windows it opens as a note beside the clock. On a Mac it opens as the same-looking page in your browser. Click, write today's list, click away. Data stays in one local JSON file with optional Obsidian filing. Limitations: no cloud sync or accounts; the Windows note does not need Node, but the Mac/board page does.
+**Riah To-Do** is a free to-do list that lives where you already look. On Windows it opens as a small note with its own taskbar button. On a Mac it opens as the same-looking page in your browser. Click, write today's list, click away. Data stays in one local JSON file with optional Obsidian filing. Limitations: no cloud sync or accounts; the Windows note does not need Node, but the Mac/board page does.
 
 
 <p align="center">
-  <img src="docs/screenshots/note-dark.png" width="49%" alt="Riah To-Do — the note open on a Windows desktop above the clock" />
-  <img src="docs/screenshots/note-scrolling.png" width="49%" alt="Riah To-Do — a smaller note" />
+  <img src="docs/screenshots/note-dark.png" width="49%" alt="Riah To-Do — the note open on a Windows desktop, with its own taskbar button" />
+  <img src="docs/screenshots/note-scrolling.png" width="49%" alt="Riah To-Do — a smaller note on the Tomorrow page" />
 </p>
 
 **The to-do list you'll actually open.**

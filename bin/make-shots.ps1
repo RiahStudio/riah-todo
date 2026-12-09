@@ -34,24 +34,24 @@ function Item($id, $label, $parent, $done, $section) {
             section = $section }
 }
 
-function Invoke-Poster([string]$store, [string]$png, [int]$w, [int]$h, [int]$scale, [string]$iconPng) {
+function Invoke-Poster([string]$store, [string]$png, [int]$w, [int]$h, [int]$scale, [string]$day = '') {
   $env:RIAH_TODO_FILE = $store
   $env:RIAH_TODO_TRAY_SHOT = (Join-Path $work ('raw-' + [IO.Path]::GetFileName($png)))
   $env:RIAH_TODO_TRAY_POSTER = $png
   $env:RIAH_TODO_TRAY_POSTER_W = $w
   $env:RIAH_TODO_TRAY_POSTER_H = $h
   $env:RIAH_TODO_TRAY_POSTER_SCALE = $scale
-  if ($iconPng) { $env:RIAH_TODO_TRAY_ICON = $iconPng }
+  if ($day) { $env:RIAH_TODO_TRAY_DAY = $day }
   $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File (Join-Path $Repo 'tray\riah-todo-tray.ps1') 2>&1
   Remove-Item Env:RIAH_TODO_TRAY_POSTER, Env:RIAH_TODO_TRAY_POSTER_W, Env:RIAH_TODO_TRAY_POSTER_H,
-    Env:RIAH_TODO_TRAY_POSTER_SCALE, Env:RIAH_TODO_TRAY_SHOT, Env:RIAH_TODO_TRAY_ICON -ErrorAction SilentlyContinue
+    Env:RIAH_TODO_TRAY_POSTER_SCALE, Env:RIAH_TODO_TRAY_SHOT, Env:RIAH_TODO_TRAY_DAY -ErrorAction SilentlyContinue
   $line = ($r | Select-String 'TRAY_POSTER_OK|TRAY_NOTE_FAILED' | Select-Object -First 1)
   if (-not $line) { throw ("no poster came back: " + ($r -join ' ')) }
   Write-Host ('  ' + $line)
   if (-not (Test-Path $png)) { throw "poster missing at $png" }
 }
 
-function New-Desktop([int]$w, [int]$h, [string]$trayIcon) {
+function New-Desktop([int]$w, [int]$h) {
   $bmp = New-Object System.Drawing.Bitmap($w, $h)
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.SmoothingMode = 'AntiAlias'
@@ -85,7 +85,8 @@ function New-Desktop([int]$w, [int]$h, [string]$trayIcon) {
   }
   $fIcon.Dispose(); $tb.Dispose(); $sf.Dispose()
 
-  # Taskbar + clock (where the tray icon lives).
+  # Taskbar + clock. The note is a regular program now (2026-12-08): its own
+  # taskbar button with the app's real icon, and no tray icon by the clock.
   $barH = 48
   $barY = $h - $barH
   $barBrush = New-Object System.Drawing.SolidBrush($BAR)
@@ -104,22 +105,29 @@ function New-Desktop([int]$w, [int]$h, [string]$trayIcon) {
   $g.DrawString($clockText, $fClock, $bClock, $clockX, ($barY + 6))
   $fClock.Dispose(); $bClock.Dispose()
 
-  # Win11 notification area. Sized and spaced for a GitHub-half-width shot:
-  # native 32px To-Do mark, Windows MDL2 wifi + volume, real gaps between them.
-  if (-not $trayIcon -or -not (Test-Path $trayIcon)) {
-    throw "missing the live tray icon at $trayIcon"
-  }
-  $appS = 32
+  # Notification area: Windows MDL2 wifi + volume, real gaps between them.
   $glyphS = 24
   $volX = [int]($clockX - 28 - $glyphS)
   $wifiX = $volX - 22 - $glyphS
-  $appX = $wifiX - 32 - $appS
   Add-TrayGlyph $g 0xE767 $volX ($barY + [int](($barH - $glyphS) / 2)) $glyphS
   Add-TrayGlyph $g 0xE701 $wifiX ($barY + [int](($barH - $glyphS) / 2)) $glyphS
-  $app = [System.Drawing.Image]::FromFile($trayIcon)
-  $iy = $barY + [int](($barH - $appS) / 2)
-  $g.DrawImage($app, $appX, $iy, $appS, $appS)
-  $app.Dispose()
+
+  # The note's own taskbar button: open, so lit with the running underline.
+  $icoPath = Join-Path $Repo 'assets\riah-todo.ico'
+  if (-not (Test-Path $icoPath)) { throw "missing the app icon at $icoPath" }
+  $btnW = 56
+  $btnX = 12
+  $lit = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(44, 47, 56))
+  $g.FillRectangle($lit, $btnX, ($barY + 1), $btnW, ($barH - 1))
+  $lit.Dispose()
+  $appS = 32
+  $ico = New-Object System.Drawing.Icon($icoPath, 64, 64)
+  $app = $ico.ToBitmap()
+  $g.DrawImage($app, ($btnX + [int](($btnW - $appS) / 2)), ($barY + [int](($barH - $appS) / 2) - 1), $appS, $appS)
+  $app.Dispose(); $ico.Dispose()
+  $line = New-Object System.Drawing.SolidBrush($PINK)
+  $g.FillRectangle($line, ($btnX + 14), ($barY + $barH - 3), ($btnW - 28), 3)
+  $line.Dispose()
 
   return @($bmp, $g, $barH)
 }
@@ -172,18 +180,17 @@ function Save-Png($bmp, [string]$path) {
   Write-Host ("  saved " + [IO.Path]::GetFileName($path) + "  " + $kb + " KB")
 }
 
-function Place-On-Desktop([string]$notePath, [string]$dest, [int]$deskW, [int]$deskH, [int]$maxNoteH, [string]$trayIcon) {
+function Place-On-Desktop([string]$notePath, [string]$dest, [int]$deskW, [int]$deskH, [int]$maxNoteH) {
   $note = [System.Drawing.Image]::FromFile($notePath)
   $scale = 1.0
   if ($note.Height -gt $maxNoteH) { $scale = $maxNoteH / $note.Height }
   $nw = [int]($note.Width * $scale)
   $nh = [int]($note.Height * $scale)
-  $pair = New-Desktop $deskW $deskH $trayIcon
+  $pair = New-Desktop $deskW $deskH
   $bmp = $pair[0]; $g = $pair[1]; $barH = $pair[2]
-  # Sit above the tray / clock, top-right - where the real note opens.
-  $nx = $deskW - $nw - 36
-  $ny = $deskH - $barH - $nh - 18
-  if ($ny -lt 24) { $ny = 24 }
+  # Top-right corner of the screen - where the real note first opens.
+  $nx = $deskW - $nw - 24
+  $ny = 24
   Add-Shadow $g $nx $ny $nw $nh
   $g.DrawImage($note, $nx, $ny, $nw, $nh)
   $g.Dispose(); $note.Dispose()
@@ -204,37 +211,36 @@ New-Store $storeA @(
   (Item 'a8' 'Riah Money' $null $false 'future')
 )
 $noteA = Join-Path $work 'note-a.png'
-$iconA = Join-Path $work 'icon-a.png'
-Invoke-Poster $storeA $noteA 520 0 2 $iconA
-if (-not (Test-Path $iconA)) { throw "live tray icon missing at $iconA" }
+Invoke-Poster $storeA $noteA 520 0 2
 
-# A different day, narrower. Only today's visible thread, so the tally matches
-# what you can actually see (hidden rows were reading as a broken count).
+# Narrower, on the Tomorrow page: one trip planned ahead, so the day pages show.
 $storeB = Join-Path $work 'b.json'
 New-Store $storeB @(
-  (Item 'b1' 'Pack for the trip' $null $false 'today'),
-  (Item 'b2' 'Find the charger' 'b1' $false 'today'),
-  (Item 'b3' 'Print the boarding pass' 'b1' $true 'today'),
-  (Item 'b4' 'Meds in the carry-on' 'b1' $false 'today')
+  (Item 'b1' 'Pack for the trip' $null $false 'tomorrow'),
+  (Item 'b2' 'Find the charger' 'b1' $false 'tomorrow'),
+  (Item 'b3' 'Print the boarding pass' 'b1' $true 'tomorrow'),
+  (Item 'b4' 'Meds in the carry-on' 'b1' $false 'tomorrow')
 )
 $noteB = Join-Path $work 'note-b.png'
-$iconB = Join-Path $work 'icon-b.png'
-Invoke-Poster $storeB $noteB 360 0 2 $iconB
-if (-not (Test-Path $iconB)) { throw "live tray icon missing at $iconB" }
+# 380 is the note's real default width; narrower broke "carry-on" at the hyphen.
+Invoke-Poster $storeB $noteB 380 0 2 'tomorrow'
 
 # ------------------------------------------------------------------ compose
 Write-Host 'Composing onto a desktop...'
 
-Place-On-Desktop $noteA (Join-Path $out 'note-dark.png') 1280 800 720 $iconA
-Place-On-Desktop $noteB (Join-Path $out 'note-scrolling.png') 1280 800 380 $iconB
+# Day pages made the note shorter, so cap it lower or it fills the desktop.
+Place-On-Desktop $noteA (Join-Path $out 'note-dark.png') 1280 800 560
+Place-On-Desktop $noteB (Join-Path $out 'note-scrolling.png') 1280 800 380
 
 # Social card: 1200x630, note on the left of a desk strip, promise on the right.
 $note = [System.Drawing.Image]::FromFile($noteA)
-$pair = New-Desktop 1200 630 $iconA
+$pair = New-Desktop 1200 630
 $bmp = $pair[0]; $g = $pair[1]; $barH = $pair[2]
-$scale = 520 / $note.Height
+# Fit by width as well as height, and start right of the desktop icons so the
+# note never sits on top of them.
+$scale = [Math]::Min(520 / $note.Height, 440 / $note.Width)
 $nw = [int]($note.Width * $scale); $nh = [int]($note.Height * $scale)
-$nx = 64; $ny = [int]((630 - $barH - $nh) / 2)
+$nx = 140; $ny = [int]((630 - $barH - $nh) / 2)
 if ($ny -lt 24) { $ny = 24 }
 Add-Shadow $g $nx $ny $nw $nh
 $g.DrawImage($note, $nx, $ny, $nw, $nh)
