@@ -48,11 +48,11 @@ No accounts with us. No sync. No telemetry.
 
 ## The note (Windows)
 
-It's a regular program on the taskbar. Click its taskbar button (or the `–` or `x` at the top right) to tuck it away; click the button again to bring it back. Starting it a second time just brings the open one forward. Quit is in the `⋯` menu, or close it from the taskbar.
+It's a regular program on the taskbar. Click its taskbar button (or the `–` at the top right) to tuck it away; click the button again to bring it back. Starting it a second time just brings the open one forward. The `x` quits it, like any other window.
 
 - Drag the note to move it; drag an edge or corner to resize
 - Drag the top or bottom edge to lock a height — then the list scrolls inside
-- Top right: `⋯` holds Clear completed tasks, Sleeping, Finished tasks, the board, Settings and Quit; `–` minimizes
+- Top right: `–` minimizes; `⋯` holds Clear completed tasks, Sleeping, Finished tasks, the board, Settings and Quit; `x` quits
 - Every small control says what it does when you hover it
 
 ## Using it

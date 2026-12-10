@@ -293,18 +293,24 @@ if (sectionOf("R1") !== "tomorrow" || sectionOf("R2") !== "tomorrow" || sectionO
   fail(`Move to Tomorrow should move the task with its step and nothing else: ${JSON.stringify(moved)}`);
 }
 
-// The minimize dash between the ... menu and the x: hover names it, a click
-// minimizes the note, and it sits in that order.
+// The top right reads - ... x. The dash: hover names it, a click minimizes.
 const seventh = runTray({ RIAH_TODO_TRAY_SHOT: path.join(dir, "note-7.png"), RIAH_TODO_TRAY_MINBTN: "1" });
 const minLine = seventh.split(/\r?\n/).find((line) => line.startsWith("MINBTN "));
 if (minLine !== "MINBTN state=Minimized tip=Minimize order=True") {
-  fail(`the minimize button should say Minimize, minimize the note, and sit between ... and x: ${minLine || seventh}`);
+  fail(`the minimize button should say Minimize, minimize the note, and sit left of ... and x: ${minLine || seventh}`);
 }
 if (!seventh.includes("TRAY_NOTE_OK")) {
   fail(`the note should come back up after minimizing: ${seventh}`);
 }
 
+// The x quits the program, like any other window's x.
+const eighth = runTray({ RIAH_TODO_TRAY_SHOT: path.join(dir, "note-8.png"), RIAH_TODO_TRAY_CLOSEBTN: "1" });
+const closeLine = eighth.split(/\r?\n/).find((line) => line.startsWith("CLOSEBTN "));
+if (closeLine !== "CLOSEBTN tip=Quit quitting=True") {
+  fail(`the x should say Quit and quit the program: ${closeLine || eighth}`);
+}
+
 console.log(
   `TRAY_NOTE_SMOKE_OK add=true tick=true stamp=true read_back=true `
-  + `subtasks=true own_tick=true pin=true day_arrows=true day_roll=true drag_reorder=true keep_ticked=true clear=true deep_open_kept=true pinned_unticked=true every_day=true day_ends_5am=true vault_trail=true row_menu=true min_button=true shot=${shot}`,
+  + `subtasks=true own_tick=true pin=true day_arrows=true day_roll=true drag_reorder=true keep_ticked=true clear=true deep_open_kept=true pinned_unticked=true every_day=true day_ends_5am=true vault_trail=true row_menu=true min_button=true x_quits=true shot=${shot}`,
 );

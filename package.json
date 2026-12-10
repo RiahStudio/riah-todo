@@ -1,6 +1,6 @@
 {
   "name": "riah-todo",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Today's list as a note by the Windows clock, or as a full page on Mac. Click the tray icon (Windows) or open the board (Mac), tick things off. One JSON file, no cloud.",
   "license": "MIT",
   "//": "private: this is an app people download from GitHub, not an npm package. It stops an accidental `npm publish`; remove it only if we deliberately choose npm distribution.",

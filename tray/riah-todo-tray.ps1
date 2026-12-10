@@ -2315,8 +2315,8 @@ function Show-Note {
 }
 
 function Dismiss-Note {
-  # The X now minimizes to the taskbar: Riah To-Do is a program that stays up
-  # (owner, 2026-12-08). Quit lives in the ... menu.
+  # Tucks the note down to the taskbar: the - button and a taskbar click.
+  # The x quits, like any other program (owner, 2026-12-11).
   # A half-typed rename is saved, not thrown away, when the note goes.
   if ($script:EditId) { Stop-Edit $true }
   $script:PopupOpen = $false
@@ -2725,8 +2725,9 @@ $script:PaintNote = {
   # as a button of its own (owner, 2026-12-08).
   $btnY = $y + [int](($headH - 22) / 2) - 1
   $script:CloseRect = New-Object System.Drawing.Rectangle(($script:WinW - $PAD - 20), $btnY, 22, 22)
-  $script:MinRect = New-Object System.Drawing.Rectangle(($script:CloseRect.X - 26), $btnY, 22, 22)
-  $script:MenuRect = New-Object System.Drawing.Rectangle(($script:MinRect.X - 26), $btnY, 22, 22)
+  # Left to right: - ... x. The menu sits by the x, the dash furthest out.
+  $script:MenuRect = New-Object System.Drawing.Rectangle(($script:CloseRect.X - 26), $btnY, 22, 22)
+  $script:MinRect = New-Object System.Drawing.Rectangle(($script:MenuRect.X - 26), $btnY, 22, 22)
   $script:ClearRect = $null
   $menuCol = if ($script:HoverMenu) { $C.Brand } else { $C.Dim }
   Draw-Glyph $g 'dots' $script:MenuRect $menuCol $C.Bg
@@ -3424,7 +3425,7 @@ $popup.add_MouseMove({
   if ($overClear) { $tipText = 'Clear completed tasks' }
   elseif ($overMenu) { $tipText = 'Clear completed, sleeping, finished, settings' }
   elseif ($overMin) { $tipText = 'Minimize' }
-  elseif ($overClose) { $tipText = 'Minimize (Quit is in the ... menu)' }
+  elseif ($overClose) { $tipText = 'Quit' }
   elseif ($overDayPrev -or $overDayNext) {
     $toDay = $script:DayOrder[$dayAt + $(if ($overDayNext) { 1 } else { -1 })]
     $tipText = switch ($toDay) {
@@ -3519,7 +3520,7 @@ $popup.add_MouseUp({
   }
   if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
   if ($script:MinRect -and $script:MinRect.Contains($pt)) { Dismiss-Note; return }
-  if ($script:CloseRect -and $script:CloseRect.Contains($pt)) { Dismiss-Note; return }
+  if ($script:CloseRect -and $script:CloseRect.Contains($pt)) { Write-TrayLog 'quit_by_x'; Quit-Tray; return }
   if ($script:ClearRect -and $script:ClearRect.Contains($pt)) {
     if ($script:EditId) { Stop-Edit $true }
     Clear-Completed
@@ -3804,7 +3805,7 @@ $awayTimer.add_Tick({
 })
 
 # Closing the window from its taskbar button (or Alt+F4) quits the program, like
-# any other. The x on the note only minimizes it.
+# any other, and so does the x on the note.
 $popup.add_FormClosed({
   param($s, $e)
   if (-not $script:Quitting) {
@@ -4060,13 +4061,33 @@ if ($script:ShotPath) {
           [void]$popup.GetType().GetMethod('OnMouseUp', $flags).Invoke($popup, [object[]]@($cArgs.psobject.BaseObject))
           [System.Windows.Forms.Application]::DoEvents()
           $minState = [string]$popup.WindowState
-          $menuLeftOfMin = ($script:MenuRect.Right -le $script:MinRect.X)
-          $minLeftOfClose = ($script:MinRect.Right -le $script:CloseRect.X)
-          Write-Host ('MINBTN state=' + $minState + ' tip=' + $minTip + ' order=' + ($menuLeftOfMin -and $minLeftOfClose))
+          # Left to right: - ... x
+          $minLeftOfMenu = ($script:MinRect.Right -le $script:MenuRect.X)
+          $menuLeftOfClose = ($script:MenuRect.Right -le $script:CloseRect.X)
+          Write-Host ('MINBTN state=' + $minState + ' tip=' + $minTip + ' order=' + ($minLeftOfMenu -and $menuLeftOfClose))
           Show-Note
           [System.Windows.Forms.Application]::DoEvents()
           Start-Sleep -Milliseconds 250
         } else { Write-Host 'MINBTN none' }
+      }
+      if ($env:RIAH_TODO_TRAY_CLOSEBTN -eq '1') {
+        # The x: hover says Quit, a click quits the program. Runs last and ends
+        # the run itself, so no picture is taken.
+        $popup.Refresh()
+        [System.Windows.Forms.Application]::DoEvents()
+        if ($script:CloseRect) {
+          $cx = $script:CloseRect.X + [int]($script:CloseRect.Width / 2)
+          $cy = $script:CloseRect.Y + [int]($script:CloseRect.Height / 2)
+          $flags = [System.Reflection.BindingFlags]'Instance,NonPublic'
+          $mArgs = [System.Windows.Forms.MouseEventArgs]::new([System.Windows.Forms.MouseButtons]::None, 0, $cx, $cy, 0)
+          [void]$popup.GetType().GetMethod('OnMouseMove', $flags).Invoke($popup, [object[]]@($mArgs.psobject.BaseObject))
+          $closeTip = [string]$script:TipText
+          $cArgs = [System.Windows.Forms.MouseEventArgs]::new([System.Windows.Forms.MouseButtons]::Left, 1, $cx, $cy, 0)
+          [void]$popup.GetType().GetMethod('OnMouseUp', $flags).Invoke($popup, [object[]]@($cArgs.psobject.BaseObject))
+          Write-Host ('CLOSEBTN tip=' + $closeTip + ' quitting=' + [bool]$script:Quitting)
+        } else { Write-Host 'CLOSEBTN none' }
+        if (-not $script:Quitting) { Quit-Tray }
+        return
       }
       if ($env:RIAH_TODO_TRAY_CLEAR -eq '1') {
         # The same call "Clear completed tasks" in the ... menu makes.
