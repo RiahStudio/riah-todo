@@ -16,6 +16,11 @@ We all want to be organized. We've all downloaded twenty different to-do apps to
 
 This one lives where you already look. Checked-off tasks clear themselves, and land in your Obsidian vault (adjustable, of course). It's one small JSON file on your own PC.
 
+<p align="center">
+  <img src="docs/screenshots/joke-license.png" width="49%" alt="Riah To-Do — Renew my license: take a number, 87. They're on 12. Make a friend in line. Go to my new friend's wedding. They're on 31." />
+  <img src="docs/screenshots/joke-garage.png" width="49%" alt="Riah To-Do — the Later page: clean out the garage, learn guitar (it's in the garage), park a car in the garage, return Steve's ladder (borrowed 2019)" />
+</p>
+
 **Free, and running in about a minute.**
 
 ## Quick start
